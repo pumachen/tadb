@@ -54,7 +54,7 @@
 
 ## Milestone 4：Tern 宿主插件集成
 
-- [ ] **Task 4.1：Luau 状态栏与快捷入口**
+- [x] **Task 4.1：Luau 状态栏与快捷入口**
   - 编写 `tern-plugin/plugin.toml` 与 `tern-plugin/window.luau`。
   - 在 Tern 状态栏显示当前在线 ADB 设备数及当前设备名，绑定快捷键一键分屏启动 `tadb`。
   - **DoD**：插件在 Tern 中无报错加载，快捷键可在任意工作区唤起 `tadb`。
