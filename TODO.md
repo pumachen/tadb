@@ -23,7 +23,7 @@
 
 ## Milestone 2：高性能结构化 `logcat` 视图
 
-- [ ] **Task 2.1：Logcat 流解析与内存节流引擎**
+- [x] **Task 2.1：Logcat 流解析与内存节流引擎**
   - 实现 `src/adb/logcat.ts`：运行 `adb -s <serial> logcat -v epoch`，解析时间戳、PID、TID、级别（V/D/I/W/E/F）、Tag 与正文，合并多行异常堆栈。
   - 实现固定容量（默认 1000 条）Ring Buffer 与 50–100ms 批量节流推送机制。
   - 补充 `tests/logcat.test.ts` 覆盖解析、堆栈合并与 Ring Buffer 覆写边界。
