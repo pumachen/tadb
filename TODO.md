@@ -2,7 +2,7 @@
 
 ## Milestone 1：工程骨架、TSP 握手与基础设备闭环（MVP）
 
-- [ ] **Task 1.1：项目初始化与环境回退**
+- [x] **Task 1.1：项目初始化与环境回退**
   - 初始化 Bun + TypeScript 工程，配置 `tsconfig.json` 与 `tern-sdk`。
   - 实现 `src/index.ts`：检测 Tern/TSP 环境、复用器环境变量（`TMUX`/`ZELLIJ`/`STY`）与 CLI 参数；非 UI 场景直接透传系统 `adb`。
   - **DoD**：普通终端运行 `tadb devices` 与 `adb devices` 行为和退出码一致；Tern 中运行 `tadb` 成功渲染空白原生 Surface。
