@@ -9,16 +9,18 @@ import {
 } from '../adb/logcat.ts';
 import { PerformanceMonitor, type MonitorSample } from '../adb/monitor.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
+import { openInteractiveShellPane } from '../adb/shell-launcher.ts';
 import { AdbDeviceTracker } from '../adb/tracker.ts';
 import { DevicesView } from './devices.tsx';
 import { applyEditEvent, type TextFieldState } from './input-utils.ts';
 import { LogcatView } from './logcat.tsx';
 import { MonitorView } from './monitor.tsx';
 import { ScreenView } from './screen.tsx';
+import { ShellView, type ShellCommandRecord } from './shell.tsx';
 
-export type ActiveTab = 'devices' | 'screen' | 'logcat' | 'monitor';
+export type ActiveTab = 'devices' | 'screen' | 'logcat' | 'monitor' | 'shell';
 
-const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat', 'monitor'];
+const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat', 'monitor', 'shell'];
 
 interface ToastBanner {
   readonly text: string;
@@ -69,6 +71,12 @@ export class TadbApp {
   #monitor: PerformanceMonitor | null = null;
   #monitorSamples: MonitorSample[] = [];
   #monitorError: string | null = null;
+
+  // Single-command shell state & interactive escape hatch
+  #shellInput: TextFieldState = { text: '', cursor: 0 };
+  #shellHistory: ShellCommandRecord[] = [];
+  #shellRunning = false;
+  #shellNextId = 1;
 
   #banner: ToastBanner | null = null;
   #disposed = false;
@@ -498,6 +506,80 @@ export class TadbApp {
     }
   }
 
+  async #runShellCommand(rawCommand?: string): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device') {
+      this.#banner = { text: '请先选择一个在线设备再执行 Shell 指令', tone: 'warning' };
+      this.render();
+      return;
+    }
+    const cmd = (rawCommand ?? this.#shellInput.text).trim();
+    if (!cmd) return;
+
+    this.#shellInput = { text: '', cursor: 0 };
+    this.#shellRunning = true;
+    this.#switchTab('shell');
+    this.render();
+
+    const start = Date.now();
+    try {
+      const res = await this.#client.shell(dev.serial, cmd);
+      if (this.#disposed) return;
+      const record: ShellCommandRecord = {
+        id: this.#shellNextId++,
+        serial: dev.serial,
+        command: cmd,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: res.exitCode,
+        durationMs: Date.now() - start,
+        executedAt: new Date().toLocaleTimeString(),
+      };
+      this.#shellHistory = [...this.#shellHistory.slice(-19), record];
+    } catch (err) {
+      if (this.#disposed) return;
+      const record: ShellCommandRecord = {
+        id: this.#shellNextId++,
+        serial: dev.serial,
+        command: cmd,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err),
+        exitCode: 1,
+        durationMs: Date.now() - start,
+        executedAt: new Date().toLocaleTimeString(),
+      };
+      this.#shellHistory = [...this.#shellHistory.slice(-19), record];
+    } finally {
+      if (!this.#disposed) {
+        this.#shellRunning = false;
+        this.render();
+      }
+    }
+  }
+
+  async #openInteractiveShell(): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device') {
+      this.#banner = { text: '请先选择一个在线设备再打开交互式 Shell', tone: 'warning' };
+      this.render();
+      return;
+    }
+    const result = await openInteractiveShellPane(dev.serial);
+    if (this.#disposed) return;
+    if (result.ok) {
+      this.#banner = {
+        text: `已在新 Tern 窗格打开交互式 Shell (-s ${dev.serial})`,
+        tone: 'success',
+      };
+    } else {
+      this.#banner = {
+        text: `打开交互式 Shell 失败：${result.error ?? '未知错误'}`,
+        tone: 'error',
+      };
+    }
+    this.render();
+  }
+
   render(): void {
     if (this.#disposed) return;
     this.#surface.render(this.#buildView());
@@ -607,13 +689,15 @@ export class TadbApp {
               { id: 'screen', label: '截屏预览' },
               { id: 'logcat', label: 'Logcat' },
               { id: 'monitor', label: '性能监控' },
+              { id: 'shell', label: 'Shell' },
             ]}
             onSelect={(ev) => {
               if (
                 ev.item === 'devices' ||
                 ev.item === 'screen' ||
                 ev.item === 'logcat' ||
-                ev.item === 'monitor'
+                ev.item === 'monitor' ||
+                ev.item === 'shell'
               ) {
                 this.#switchTab(ev.item);
               }
@@ -727,7 +811,7 @@ export class TadbApp {
                 this.render();
               }}
             />
-          ) : (
+          ) : this.#activeTab === 'monitor' ? (
             <MonitorView
               device={active}
               packages={this.#packages}
@@ -746,18 +830,75 @@ export class TadbApp {
                 this.render();
               }}
             />
+          ) : (
+            <ShellView
+              device={active}
+              history={this.#shellHistory}
+              running={this.#shellRunning}
+              onClearHistory={() => {
+                this.#shellHistory = [];
+                this.render();
+              }}
+              onOpenInteractiveShell={() => void this.#openInteractiveShell()}
+            />
           )}
         </col>
       ),
       dock: (
-        <status>
-          <seg icon="keyboard" text="Tab 切换页签 · r 刷新 · q / Esc 退出" />
-          <seg
-            side="right"
-            icon="plug"
-            text={active ? `-s ${active.serial}` : 'no device'}
-          />
-        </status>
+        <col gap="xs">
+          <row gap="xs" align="center">
+            <input
+              key="dock-shell-input"
+              icon="terminal"
+              mono
+              clear
+              sendable
+              grow={1}
+              prefix={active ? `adb -s ${active.serial} shell` : 'adb shell'}
+              placeholder="输入单条非交互式指令并按 Enter 执行…"
+              text={this.#shellInput.text}
+              cursor={this.#shellInput.cursor}
+              buttons={[
+                {
+                  act: 'run',
+                  text: '执行',
+                  icon: 'run',
+                  variant: 'primary',
+                  disabled: !active || active.state !== 'device' || this.#shellRunning,
+                  busy: this.#shellRunning,
+                },
+                {
+                  act: 'interactive',
+                  text: '打开交互式 Shell',
+                  icon: 'terminal',
+                  variant: 'default',
+                  disabled: !active || active.state !== 'device',
+                },
+              ]}
+              onEdit={(ev: EditEvent) => {
+                this.#shellInput = applyEditEvent(this.#shellInput, ev);
+                this.render();
+              }}
+              onSend={(ev) => void this.#runShellCommand(ev.text)}
+              onAction={{
+                clear: () => {
+                  this.#shellInput = { text: '', cursor: 0 };
+                  this.render();
+                },
+                run: () => void this.#runShellCommand(),
+                interactive: () => void this.#openInteractiveShell(),
+              }}
+            />
+          </row>
+          <status>
+            <seg icon="keyboard" text="Tab 切换页签 · r 刷新 · q / Esc 退出" />
+            <seg
+              side="right"
+              icon="plug"
+              text={active ? `-s ${active.serial}` : 'no device'}
+            />
+          </status>
+        </col>
       ),
     };
   }
