@@ -7,7 +7,7 @@
   - 实现 `src/index.ts`：检测 Tern/TSP 环境、复用器环境变量（`TMUX`/`ZELLIJ`/`STY`）与 CLI 参数；非 UI 场景直接透传系统 `adb`。
   - **DoD**：普通终端运行 `tadb devices` 与 `adb devices` 行为和退出码一致；Tern 中运行 `tadb` 成功渲染空白原生 Surface。
 
-- [ ] **Task 1.2：ADB 协议层与设备实时监听**
+- [x] **Task 1.2：ADB 协议层与设备实时监听**
   - 实现 `src/adb/tracker.ts`：连接 `127.0.0.1:5037` 发送 `host:track-devices`，解析设备增删与状态变更（含自动 `adb start-server` 重连）。
   - 实现 `src/adb/client.ts`：封装通用命令执行器，强制注入 `-s <serial>`。
   - 实现 `src/adb/parsers.ts` 及 `tests/parsers.test.ts`：覆盖 `devices -l` 解析单测。
