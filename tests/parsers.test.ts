@@ -4,7 +4,9 @@ import {
   AdbStreamFrameParser,
   encodeAdbProtocolRequest,
   inferConnectionType,
+  parseBatteryInfo,
   parseDevicesLong,
+  parseMemInfo,
   parseThirdPartyPackages,
   parseTrackDevicesPayload,
 } from '../src/adb/parsers.ts';
@@ -156,5 +158,75 @@ describe('ADB parsers & protocol framing', () => {
     ]);
     expect(() => buildDeviceCommandArgs('', ['shell', 'ls'])).toThrow();
     expect(() => buildDeviceCommandArgs('   ', ['shell', 'ls'])).toThrow();
+  });
+
+  test('parseBatteryInfo parses level, temperature (tenths of C) and power sources', () => {
+    const sample = [
+      'Current Battery Service state:',
+      '  AC powered: false',
+      '  USB powered: true',
+      '  Wireless powered: false',
+      '  status: 2',
+      '  level: 84',
+      '  scale: 100',
+      '  temperature: 342',
+    ].join('\n');
+
+    expect(parseBatteryInfo(sample)).toEqual({
+      acPowered: false,
+      usbPowered: true,
+      wirelessPowered: false,
+      status: 2,
+      level: 84,
+      scale: 100,
+      temperatureC: 34.2,
+    });
+  });
+
+  test('parseMemInfo parses App Summary TOTAL PSS and heap breakdown', () => {
+    const sample = [
+      'Applications Memory Usage (in Kilobytes):',
+      'Uptime: 1234567 Realtime: 1234567',
+      '',
+      '** MEMINFO in pid 24680 [com.example.demo] **',
+      'App Summary',
+      '                       Pss(KB)',
+      '                        ------',
+      '           Java Heap:    20480',
+      '         Native Heap:    40960',
+      '                Code:    10240',
+      '               Stack:      512',
+      '            Graphics:    30720',
+      '       Private Other:     5120',
+      '              System:     2048',
+      '           TOTAL PSS:   110080            TOTAL RSS:   180000',
+    ].join('\n');
+
+    expect(parseMemInfo(sample)).toEqual({
+      pid: 24680,
+      processName: 'com.example.demo',
+      totalPssKb: 110080,
+      totalPssMb: 107.5,
+      javaHeapKb: 20480,
+      nativeHeapKb: 40960,
+      graphicsKb: 30720,
+    });
+  });
+
+  test('parseMemInfo parses classic TOTAL row and handles non-running package', () => {
+    const classic = [
+      '** MEMINFO in pid 9001 [com.legacy.app] **',
+      '        TOTAL   65536    40000    12000',
+    ].join('\n');
+    expect(parseMemInfo(classic)).toEqual({
+      pid: 9001,
+      processName: 'com.legacy.app',
+      totalPssKb: 65536,
+      totalPssMb: 64,
+    });
+
+    expect(parseMemInfo('No process found for: com.stopped.app')).toEqual({
+      notRunning: true,
+    });
   });
 });

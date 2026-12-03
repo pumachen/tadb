@@ -7,16 +7,18 @@ import {
   type LogEntry,
   type LogLevel,
 } from '../adb/logcat.ts';
+import { PerformanceMonitor, type MonitorSample } from '../adb/monitor.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
 import { AdbDeviceTracker } from '../adb/tracker.ts';
 import { DevicesView } from './devices.tsx';
 import { applyEditEvent, type TextFieldState } from './input-utils.ts';
 import { LogcatView } from './logcat.tsx';
+import { MonitorView } from './monitor.tsx';
 import { ScreenView } from './screen.tsx';
 
-export type ActiveTab = 'devices' | 'screen' | 'logcat';
+export type ActiveTab = 'devices' | 'screen' | 'logcat' | 'monitor';
 
-const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat'];
+const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat', 'monitor'];
 
 interface ToastBanner {
   readonly text: string;
@@ -62,6 +64,11 @@ export class TadbApp {
   #logPaused = false;
   #logExpandedStacks: Set<number> = new Set();
   #logError: string | null = null;
+
+  // Performance monitor state & managed timer
+  #monitor: PerformanceMonitor | null = null;
+  #monitorSamples: MonitorSample[] = [];
+  #monitorError: string | null = null;
 
   #banner: ToastBanner | null = null;
   #disposed = false;
@@ -130,6 +137,7 @@ export class TadbApp {
     process.off('SIGINT', this.#onSignal);
     process.off('SIGTERM', this.#onSignal);
     this.#stopLogcat();
+    this.#stopMonitor();
     this.#tracker.stop();
     try {
       await this.#surface.close({ keep: false });
@@ -162,6 +170,7 @@ export class TadbApp {
       this.#selectedPackage = null;
       this.#resetScreenState();
       this.#stopLogcat();
+      this.#stopMonitor();
     } else if (!prevSerial || !devices.some((d) => d.serial === prevSerial)) {
       const firstOnline = devices.find((d) => d.state === 'device') ?? devices[0]!;
       this.#selectedSerial = firstOnline.serial;
@@ -171,8 +180,11 @@ export class TadbApp {
       if (prevState !== nextState) {
         if (nextState !== 'device') {
           this.#stopLogcat();
+          this.#stopMonitor();
         } else if (this.#activeTab === 'logcat') {
           this.#startLogcat();
+        } else if (this.#activeTab === 'monitor') {
+          this.#startMonitor();
         }
       }
     }
@@ -195,17 +207,22 @@ export class TadbApp {
     this.#packagesError = null;
     this.#resetScreenState();
     this.#stopLogcat();
+    this.#stopMonitor();
     this.#logEntries = [];
     this.#logDropped = 0;
     this.#logExpandedStacks = new Set();
     this.#logResolvedPids = new Set();
     this.#logError = null;
+    this.#monitorSamples = [];
+    this.#monitorError = null;
 
     void this.#refreshPackages();
     if (this.#activeTab === 'screen') {
       void this.#refreshScreen();
     } else if (this.#activeTab === 'logcat') {
       this.#startLogcat();
+    } else if (this.#activeTab === 'monitor') {
+      this.#startMonitor();
     }
   }
 
@@ -225,11 +242,16 @@ export class TadbApp {
     if (prev === 'logcat' && tab !== 'logcat') {
       this.#stopLogcat();
     }
+    if (prev === 'monitor' && tab !== 'monitor') {
+      this.#stopMonitor();
+    }
 
     if (tab === 'screen' && !this.#screenBlobId && !this.#screenLoading) {
       void this.#refreshScreen();
     } else if (tab === 'logcat') {
       this.#startLogcat();
+    } else if (tab === 'monitor') {
+      this.#startMonitor();
     }
     this.render();
   }
@@ -269,6 +291,40 @@ export class TadbApp {
     if (this.#logcatStream) {
       this.#logcatStream.stop();
       this.#logcatStream = null;
+    }
+  }
+
+  #startMonitor(): void {
+    this.#stopMonitor();
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device' || this.#disposed) return;
+
+    this.#monitorError = null;
+    const monitor = new PerformanceMonitor({
+      serial: dev.serial,
+      packageName: this.#selectedPackage,
+      client: this.#client,
+      intervalMs: 1500,
+      maxSamples: 40,
+      onSample: (samples, error) => {
+        if (this.#disposed || this.#monitor !== monitor) return;
+        this.#monitorSamples = [...samples];
+        this.#monitorError = error;
+        const latest = samples[samples.length - 1];
+        if (latest?.batteryInfo) {
+          this.#batteries = { ...this.#batteries, [dev.serial]: latest.batteryInfo };
+        }
+        this.render();
+      },
+    });
+    this.#monitor = monitor;
+    monitor.start();
+  }
+
+  #stopMonitor(): void {
+    if (this.#monitor) {
+      this.#monitor.stop();
+      this.#monitor = null;
     }
   }
 
@@ -328,6 +384,9 @@ export class TadbApp {
         this.#selectedPackage = pkgs[0] ?? null;
       } else if (!this.#selectedPackage && pkgs.length > 0) {
         this.#selectedPackage = pkgs[0] ?? null;
+      }
+      if (this.#monitor && this.#selectedPackage) {
+        this.#monitor.setPackageName(this.#selectedPackage);
       }
     } catch (err) {
       if (this.#disposed || this.#selectedSerial !== targetSerial) return;
@@ -547,9 +606,15 @@ export class TadbApp {
               { id: 'devices', label: '设备与应用' },
               { id: 'screen', label: '截屏预览' },
               { id: 'logcat', label: 'Logcat' },
+              { id: 'monitor', label: '性能监控' },
             ]}
             onSelect={(ev) => {
-              if (ev.item === 'devices' || ev.item === 'screen' || ev.item === 'logcat') {
+              if (
+                ev.item === 'devices' ||
+                ev.item === 'screen' ||
+                ev.item === 'logcat' ||
+                ev.item === 'monitor'
+              ) {
                 this.#switchTab(ev.item);
               }
             }}
@@ -598,7 +663,7 @@ export class TadbApp {
               onRefresh={() => void this.#refreshScreen()}
               onSave={() => void this.#saveScreen()}
             />
-          ) : (
+          ) : this.#activeTab === 'logcat' ? (
             <LogcatView
               device={active}
               entries={filteredLogs}
@@ -659,6 +724,25 @@ export class TadbApp {
                   next.add(entryId);
                 }
                 this.#logExpandedStacks = next;
+                this.render();
+              }}
+            />
+          ) : (
+            <MonitorView
+              device={active}
+              packages={this.#packages}
+              selectedPackage={this.#selectedPackage}
+              samples={this.#monitorSamples}
+              error={this.#monitorError}
+              onSelectPackage={(pkg) => {
+                this.#selectedPackage = pkg;
+                this.#monitorSamples = [];
+                this.#monitor?.setPackageName(pkg);
+                this.render();
+              }}
+              onClearSamples={() => {
+                this.#monitor?.clear();
+                this.#monitorSamples = [];
                 this.render();
               }}
             />

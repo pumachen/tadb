@@ -2,9 +2,11 @@ import { resolveAdbBinary } from '../env.ts';
 import {
   parseBatteryInfo,
   parseDevicesLong,
+  parseMemInfo,
   parseThirdPartyPackages,
   type AdbDevice,
   type BatteryInfo,
+  type MemInfo,
 } from './parsers.ts';
 
 export interface AdbCommandResult {
@@ -192,6 +194,16 @@ export class AdbClient {
       throw new Error(res.stderr.trim() || `dumpsys battery failed (exit ${res.exitCode})`);
     }
     return parseBatteryInfo(res.stdout);
+  }
+
+  async getMemInfo(serial: string, packageName: string): Promise<MemInfo> {
+    const res = await this.exec(serial, ['shell', 'dumpsys', 'meminfo', packageName], {
+      timeoutMs: 10_000,
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(res.stderr.trim() || `dumpsys meminfo failed (exit ${res.exitCode})`);
+    }
+    return parseMemInfo(res.stdout);
   }
 
   async #runText(args: readonly string[], timeoutMs: number): Promise<AdbCommandResult> {

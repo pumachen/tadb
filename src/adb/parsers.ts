@@ -311,3 +311,92 @@ export function parseBatteryInfo(output: string): BatteryInfo {
     ...(wirelessPowered !== undefined ? { wirelessPowered } : {}),
   };
 }
+
+export interface MemInfo {
+  readonly pid?: number;
+  readonly processName?: string;
+  readonly totalPssKb?: number;
+  readonly totalPssMb?: number;
+  readonly javaHeapKb?: number;
+  readonly nativeHeapKb?: number;
+  readonly graphicsKb?: number;
+  readonly notRunning?: boolean;
+}
+
+/**
+ * Parse `adb shell dumpsys meminfo <pkg>` output into structured PSS & heap metrics.
+ */
+export function parseMemInfo(output: string): MemInfo {
+  if (/No process found for:/i.test(output)) {
+    return { notRunning: true };
+  }
+
+  let pid: number | undefined;
+  let processName: string | undefined;
+  let totalPssKb: number | undefined;
+  let javaHeapKb: number | undefined;
+  let nativeHeapKb: number | undefined;
+  let graphicsKb: number | undefined;
+
+  const headerMatch = /\*\*\s*MEMINFO in pid\s+(\d+)\s+\[([^\]]+)\]/i.exec(output);
+  if (headerMatch) {
+    const parsedPid = Number.parseInt(headerMatch[1]!, 10);
+    if (Number.isFinite(parsedPid)) pid = parsedPid;
+    processName = headerMatch[2]!.trim();
+  }
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // App Summary format: `TOTAL PSS:   123456            TOTAL RSS:   234567`
+    const totalPssMatch = /^TOTAL\s+PSS:\s+(\d+)/i.exec(line);
+    if (totalPssMatch) {
+      const kb = Number.parseInt(totalPssMatch[1]!, 10);
+      if (Number.isFinite(kb)) totalPssKb = kb;
+      continue;
+    }
+
+    // Classic table format: `TOTAL   123456    98765 ...` (skip `TOTAL SWAP`)
+    if (totalPssKb === undefined) {
+      const totalRowMatch = /^TOTAL\s+(\d+)\s+\d+/.exec(line);
+      if (totalRowMatch) {
+        const kb = Number.parseInt(totalRowMatch[1]!, 10);
+        if (Number.isFinite(kb)) totalPssKb = kb;
+        continue;
+      }
+    }
+
+    const javaMatch = /^Java Heap:\s+(\d+)/i.exec(line);
+    if (javaMatch) {
+      const kb = Number.parseInt(javaMatch[1]!, 10);
+      if (Number.isFinite(kb)) javaHeapKb = kb;
+      continue;
+    }
+
+    const nativeMatch = /^Native Heap:\s+(\d+)/i.exec(line);
+    if (nativeMatch) {
+      const kb = Number.parseInt(nativeMatch[1]!, 10);
+      if (Number.isFinite(kb)) nativeHeapKb = kb;
+      continue;
+    }
+
+    const graphicsMatch = /^Graphics:\s+(\d+)/i.exec(line);
+    if (graphicsMatch) {
+      const kb = Number.parseInt(graphicsMatch[1]!, 10);
+      if (Number.isFinite(kb)) graphicsKb = kb;
+      continue;
+    }
+  }
+
+  return {
+    ...(pid !== undefined ? { pid } : {}),
+    ...(processName !== undefined ? { processName } : {}),
+    ...(totalPssKb !== undefined
+      ? { totalPssKb, totalPssMb: Number((totalPssKb / 1024).toFixed(2)) }
+      : {}),
+    ...(javaHeapKb !== undefined ? { javaHeapKb } : {}),
+    ...(nativeHeapKb !== undefined ? { nativeHeapKb } : {}),
+    ...(graphicsKb !== undefined ? { graphicsKb } : {}),
+  };
+}

@@ -39,7 +39,7 @@
 
 ## Milestone 3：性能监控图表与 Shell 联动
 
-- [ ] **Task 3.1：`dumpsys` 指标采集与实时图表**
+- [x] **Task 3.1：`dumpsys` 指标采集与实时图表**
   - 扩展 `src/adb/parsers.ts`：解析 `dumpsys meminfo <pkg>`（PSS 内存）与 `dumpsys battery`（电量/温度），补充对应单测。
   - 实现 `src/ui/monitor.tsx`：按 1–2s 间隔采样，使用 TSP `chart` 节点绘制实时折线图。
   - 切离监控 Tab 或退出时自动清理定时器与子进程。
