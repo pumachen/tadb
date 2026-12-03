@@ -13,7 +13,7 @@
   - 实现 `src/adb/parsers.ts` 及 `tests/parsers.test.ts`：覆盖 `devices -l` 解析单测。
   - **DoD**：插拔设备或开关无线调试时 500ms 内刷新状态，无轮询子进程，单测通过。
 
-- [ ] **Task 1.3：设备卡片、截屏预览与常用应用操作**
+- [x] **Task 1.3：设备卡片、截屏预览与常用应用操作**
   - 实现 `src/ui/devices.tsx`：用 `card` / `rows` 渲染在线设备（型号、序列号、连接方式、电量），点击切换当前目标设备。
   - 实现 `src/ui/screen.tsx`：通过 `exec-out screencap -p` 内存流渲染 `image` 节点，提供“刷新”和“保存到本地”按钮。
   - 接入第三方应用列表（`pm list packages -3`）及快捷按钮：**强停（force-stop）**、**清数据（pm clear）**、**重启应用**。

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
-import { connect, span, ui } from '@stencil-hq/tern';
+import { connect } from '@stencil-hq/tern';
 import { getFallbackReason, passthroughAdb } from './env.ts';
+import { TadbApp } from './ui/app.tsx';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -27,51 +28,8 @@ async function main(): Promise<void> {
     closable: true,
   });
 
-  surface.render(
-    ui.col(
-      { gap: 'md' },
-      ui.row(
-        { justify: 'between', align: 'center' },
-        ui.text(span('tadb', 'title'), span(' · Tern Native ADB Console', 'muted')),
-        ui.badge({ tone: 'info' }, 'Ready'),
-      ),
-      ui.empty({
-        icon: 'plug',
-        title: 'tadb Surface Ready',
-        text: 'Press q or Esc to exit.',
-      }),
-    ),
-  );
-
-  const cleanup = async (): Promise<void> => {
-    try {
-      await surface.close({ keep: false });
-    } catch {
-      // Ignore close errors during teardown
-    }
-    try {
-      await session.close();
-    } catch {
-      // Ignore close errors during teardown
-    }
-  };
-
-  try {
-    for await (const input of session) {
-      if (input.type === 'key') {
-        const { key } = input;
-        if (
-          key.name === 'escape' ||
-          (key.name === 'q' && !key.ctrl && !key.alt && !key.meta) ||
-          (key.name === 'c' && key.ctrl)
-        ) {
-          break;
-        }
-      }
-    }
-  } finally {
-    await cleanup();
-  }
+  const app = new TadbApp(session, surface);
+  await app.run();
 }
 
 if (import.meta.main) {

@@ -1,8 +1,10 @@
 import { resolveAdbBinary } from '../env.ts';
 import {
+  parseBatteryInfo,
   parseDevicesLong,
   parseThirdPartyPackages,
   type AdbDevice,
+  type BatteryInfo,
 } from './parsers.ts';
 
 export interface AdbCommandResult {
@@ -182,6 +184,14 @@ export class AdbClient {
 
   async shell(serial: string, command: string): Promise<AdbCommandResult> {
     return this.exec(serial, ['shell', command], { timeoutMs: 20_000 });
+  }
+
+  async getBatteryInfo(serial: string): Promise<BatteryInfo> {
+    const res = await this.exec(serial, ['shell', 'dumpsys', 'battery']);
+    if (res.exitCode !== 0) {
+      throw new Error(res.stderr.trim() || `dumpsys battery failed (exit ${res.exitCode})`);
+    }
+    return parseBatteryInfo(res.stdout);
   }
 
   async #runText(args: readonly string[], timeoutMs: number): Promise<AdbCommandResult> {

@@ -238,3 +238,76 @@ export function parseThirdPartyPackages(output: string): string[] {
   packages.sort((a, b) => a.localeCompare(b));
   return packages;
 }
+
+export interface BatteryInfo {
+  readonly level?: number;
+  readonly scale?: number;
+  readonly temperatureC?: number;
+  readonly status?: number;
+  readonly acPowered?: boolean;
+  readonly usbPowered?: boolean;
+  readonly wirelessPowered?: boolean;
+}
+
+/**
+ * Parse `adb shell dumpsys battery` output into structured battery metrics.
+ */
+export function parseBatteryInfo(output: string): BatteryInfo {
+  let level: number | undefined;
+  let scale: number | undefined;
+  let temperatureC: number | undefined;
+  let status: number | undefined;
+  let acPowered: boolean | undefined;
+  let usbPowered: boolean | undefined;
+  let wirelessPowered: boolean | undefined;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = line.slice(0, colonIdx).trim();
+    const val = line.slice(colonIdx + 1).trim();
+
+    switch (key) {
+      case 'level': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) level = n;
+        break;
+      }
+      case 'scale': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) scale = n;
+        break;
+      }
+      case 'temperature': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) temperatureC = n / 10;
+        break;
+      }
+      case 'status': {
+        const n = Number.parseInt(val, 10);
+        if (Number.isFinite(n)) status = n;
+        break;
+      }
+      case 'AC powered':
+        acPowered = val === 'true';
+        break;
+      case 'USB powered':
+        usbPowered = val === 'true';
+        break;
+      case 'Wireless powered':
+        wirelessPowered = val === 'true';
+        break;
+    }
+  }
+
+  return {
+    ...(level !== undefined ? { level } : {}),
+    ...(scale !== undefined ? { scale } : {}),
+    ...(temperatureC !== undefined ? { temperatureC } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(acPowered !== undefined ? { acPowered } : {}),
+    ...(usbPowered !== undefined ? { usbPowered } : {}),
+    ...(wirelessPowered !== undefined ? { wirelessPowered } : {}),
+  };
+}
