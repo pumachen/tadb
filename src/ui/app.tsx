@@ -1,12 +1,22 @@
 import path from 'node:path';
-import type { Renderable, Session, Surface } from '@stencil-hq/tern';
+import type { EditEvent, Renderable, Session, Surface } from '@stencil-hq/tern';
 import { AdbClient } from '../adb/client.ts';
+import {
+  filterLogEntries,
+  LogcatStream,
+  type LogEntry,
+  type LogLevel,
+} from '../adb/logcat.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
 import { AdbDeviceTracker } from '../adb/tracker.ts';
 import { DevicesView } from './devices.tsx';
+import { applyEditEvent, type TextFieldState } from './input-utils.ts';
+import { LogcatView } from './logcat.tsx';
 import { ScreenView } from './screen.tsx';
 
-export type ActiveTab = 'devices' | 'screen';
+export type ActiveTab = 'devices' | 'screen' | 'logcat';
+
+const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat'];
 
 interface ToastBanner {
   readonly text: string;
@@ -41,8 +51,23 @@ export class TadbApp {
   #screenError: string | null = null;
   #screenSavedPath: string | null = null;
 
+  // Logcat state & managed subprocess
+  #logcatStream: LogcatStream | null = null;
+  #logEntries: LogEntry[] = [];
+  #logDropped = 0;
+  #logMinLevel: LogLevel = 'V';
+  #logPidOrPkg: TextFieldState = { text: '', cursor: 0 };
+  #logResolvedPids: Set<number> = new Set();
+  #logKeyword: TextFieldState = { text: '', cursor: 0 };
+  #logPaused = false;
+  #logExpandedStacks: Set<number> = new Set();
+  #logError: string | null = null;
+
   #banner: ToastBanner | null = null;
   #disposed = false;
+  readonly #onSignal = (): void => {
+    void this.dispose();
+  };
 
   constructor(session: Session, surface: Surface, client: AdbClient = new AdbClient()) {
     this.#session = session;
@@ -60,6 +85,8 @@ export class TadbApp {
   }
 
   start(): void {
+    process.on('SIGINT', this.#onSignal);
+    process.on('SIGTERM', this.#onSignal);
     this.#tracker.start();
     this.render();
   }
@@ -78,11 +105,15 @@ export class TadbApp {
           break;
         }
         if (key.name === 'tab') {
-          this.#switchTab(this.#activeTab === 'devices' ? 'screen' : 'devices');
+          const idx = TAB_ORDER.indexOf(this.#activeTab);
+          const nextIdx = key.shift
+            ? (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length
+            : (idx + 1) % TAB_ORDER.length;
+          this.#switchTab(TAB_ORDER[nextIdx]!);
         } else if (key.name === 'r' && !key.ctrl && !key.alt && !key.meta) {
           if (this.#activeTab === 'screen') {
             void this.#refreshScreen();
-          } else {
+          } else if (this.#activeTab === 'devices') {
             void this.#refreshPackages();
             void this.#refreshAllBatteries();
           }
@@ -96,6 +127,9 @@ export class TadbApp {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    process.off('SIGINT', this.#onSignal);
+    process.off('SIGTERM', this.#onSignal);
+    this.#stopLogcat();
     this.#tracker.stop();
     try {
       await this.#surface.close({ keep: false });
@@ -117,6 +151,9 @@ export class TadbApp {
   #handleDevicesChanged(devices: AdbDevice[]): void {
     if (this.#disposed) return;
     const prevSerial = this.#selectedSerial;
+    const prevState = prevSerial
+      ? this.#devices.find((d) => d.serial === prevSerial)?.state
+      : undefined;
     this.#devices = devices;
 
     if (devices.length === 0) {
@@ -124,12 +161,20 @@ export class TadbApp {
       this.#packages = [];
       this.#selectedPackage = null;
       this.#resetScreenState();
+      this.#stopLogcat();
     } else if (!prevSerial || !devices.some((d) => d.serial === prevSerial)) {
       const firstOnline = devices.find((d) => d.state === 'device') ?? devices[0]!;
       this.#selectedSerial = firstOnline.serial;
       this.#onDeviceSwitched();
-    } else if (prevSerial !== this.#selectedSerial) {
-      this.#onDeviceSwitched();
+    } else {
+      const nextState = devices.find((d) => d.serial === prevSerial)?.state;
+      if (prevState !== nextState) {
+        if (nextState !== 'device') {
+          this.#stopLogcat();
+        } else if (this.#activeTab === 'logcat') {
+          this.#startLogcat();
+        }
+      }
     }
 
     void this.#refreshAllBatteries();
@@ -149,9 +194,18 @@ export class TadbApp {
     this.#selectedPackage = null;
     this.#packagesError = null;
     this.#resetScreenState();
+    this.#stopLogcat();
+    this.#logEntries = [];
+    this.#logDropped = 0;
+    this.#logExpandedStacks = new Set();
+    this.#logResolvedPids = new Set();
+    this.#logError = null;
+
     void this.#refreshPackages();
     if (this.#activeTab === 'screen') {
       void this.#refreshScreen();
+    } else if (this.#activeTab === 'logcat') {
+      this.#startLogcat();
     }
   }
 
@@ -165,11 +219,81 @@ export class TadbApp {
 
   #switchTab(tab: ActiveTab): void {
     if (this.#activeTab === tab) return;
+    const prev = this.#activeTab;
     this.#activeTab = tab;
+
+    if (prev === 'logcat' && tab !== 'logcat') {
+      this.#stopLogcat();
+    }
+
     if (tab === 'screen' && !this.#screenBlobId && !this.#screenLoading) {
       void this.#refreshScreen();
+    } else if (tab === 'logcat') {
+      this.#startLogcat();
     }
     this.render();
+  }
+
+  #startLogcat(): void {
+    this.#stopLogcat();
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device' || this.#disposed) return;
+
+    this.#logError = null;
+    const stream = new LogcatStream({
+      serial: dev.serial,
+      capacity: 1000,
+      flushIntervalMs: 75,
+      onBatch: (entries, meta) => {
+        if (this.#disposed || this.#logcatStream !== stream) return;
+        this.#logEntries = entries;
+        this.#logDropped = meta.dropped;
+        this.render();
+      },
+      onError: (msg) => {
+        if (this.#disposed || this.#logcatStream !== stream) return;
+        this.#logError = msg;
+        this.render();
+      },
+    });
+    stream.setPaused(this.#logPaused);
+    this.#logcatStream = stream;
+    stream.start();
+
+    if (this.#logPidOrPkg.text.trim() && !/^\d+$/.test(this.#logPidOrPkg.text.trim())) {
+      void this.#resolvePackagePids(this.#logPidOrPkg.text.trim());
+    }
+  }
+
+  #stopLogcat(): void {
+    if (this.#logcatStream) {
+      this.#logcatStream.stop();
+      this.#logcatStream = null;
+    }
+  }
+
+  async #resolvePackagePids(pkgQuery: string): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device' || !pkgQuery) {
+      this.#logResolvedPids = new Set();
+      return;
+    }
+    const targetSerial = dev.serial;
+    try {
+      const res = await this.#client.exec(targetSerial, ['shell', 'pidof', pkgQuery], {
+        timeoutMs: 3000,
+      });
+      if (this.#disposed || this.#selectedSerial !== targetSerial) return;
+      const pids = new Set<number>();
+      for (const token of res.stdout.trim().split(/\s+/)) {
+        const n = Number.parseInt(token, 10);
+        if (Number.isFinite(n) && n > 0) pids.add(n);
+      }
+      this.#logResolvedPids = pids;
+      this.render();
+    } catch {
+      // Ignore pidof failure (e.g. partial package string)
+    }
   }
 
   async #refreshAllBatteries(): Promise<void> {
@@ -332,6 +456,16 @@ export class TadbApp {
           ? 'error'
           : 'warning';
 
+    const filteredLogs =
+      this.#activeTab === 'logcat'
+        ? filterLogEntries(this.#logEntries, {
+            minLevel: this.#logMinLevel,
+            pidOrPkg: this.#logPidOrPkg.text,
+            keyword: this.#logKeyword.text,
+            resolvedPids: this.#logResolvedPids,
+          })
+        : [];
+
     return {
       main: (
         <col gap="md">
@@ -412,9 +546,10 @@ export class TadbApp {
             items={[
               { id: 'devices', label: '设备与应用' },
               { id: 'screen', label: '截屏预览' },
+              { id: 'logcat', label: 'Logcat' },
             ]}
             onSelect={(ev) => {
-              if (ev.item === 'devices' || ev.item === 'screen') {
+              if (ev.item === 'devices' || ev.item === 'screen' || ev.item === 'logcat') {
                 this.#switchTab(ev.item);
               }
             }}
@@ -450,7 +585,7 @@ export class TadbApp {
               }}
               onRestartApp={(pkg) => void this.#runAppAction('restart', pkg)}
             />
-          ) : (
+          ) : this.#activeTab === 'screen' ? (
             <ScreenView
               device={active}
               blobId={this.#screenBlobId}
@@ -462,6 +597,70 @@ export class TadbApp {
               savedPath={this.#screenSavedPath}
               onRefresh={() => void this.#refreshScreen()}
               onSave={() => void this.#saveScreen()}
+            />
+          ) : (
+            <LogcatView
+              device={active}
+              entries={filteredLogs}
+              totalBuffered={this.#logEntries.length}
+              droppedCount={this.#logDropped}
+              minLevel={this.#logMinLevel}
+              pidOrPkg={this.#logPidOrPkg}
+              keyword={this.#logKeyword}
+              paused={this.#logPaused}
+              expandedStacks={this.#logExpandedStacks}
+              streamError={this.#logError}
+              onChangeLevel={(level) => {
+                this.#logMinLevel = level;
+                this.render();
+              }}
+              onEditPidOrPkg={(ev: EditEvent) => {
+                this.#logPidOrPkg = applyEditEvent(this.#logPidOrPkg, ev);
+                const q = this.#logPidOrPkg.text.trim();
+                if (!q || /^\d+$/.test(q)) {
+                  this.#logResolvedPids = new Set();
+                }
+                this.render();
+              }}
+              onClearPidOrPkg={() => {
+                this.#logPidOrPkg = { text: '', cursor: 0 };
+                this.#logResolvedPids = new Set();
+                this.render();
+              }}
+              onSubmitPidOrPkg={(text) => {
+                this.#logPidOrPkg = { text, cursor: text.length };
+                void this.#resolvePackagePids(text.trim());
+                this.render();
+              }}
+              onEditKeyword={(ev: EditEvent) => {
+                this.#logKeyword = applyEditEvent(this.#logKeyword, ev);
+                this.render();
+              }}
+              onClearKeyword={() => {
+                this.#logKeyword = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onTogglePause={() => {
+                this.#logPaused = !this.#logPaused;
+                this.#logcatStream?.setPaused(this.#logPaused);
+                this.render();
+              }}
+              onClearLogs={() => {
+                this.#logcatStream?.clear();
+                this.#logEntries = [];
+                this.#logExpandedStacks = new Set();
+                this.render();
+              }}
+              onToggleStack={(entryId, collapsed) => {
+                const next = new Set(this.#logExpandedStacks);
+                if (collapsed) {
+                  next.delete(entryId);
+                } else {
+                  next.add(entryId);
+                }
+                this.#logExpandedStacks = next;
+                this.render();
+              }}
             />
           )}
         </col>
