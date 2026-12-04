@@ -8,6 +8,16 @@ import {
   type LogLevel,
 } from '../adb/logcat.ts';
 import { PerformanceMonitor, type MonitorSample } from '../adb/monitor.ts';
+import {
+  createQrPairingSession,
+  generateQrPng,
+  normalizeHostPort,
+  normalizePairingCode,
+  QrPairingWatcher,
+  type MdnsService,
+  type QrPairingCredentials,
+  type QrPairingState,
+} from '../adb/pairing.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
 import { openInteractiveShellPane } from '../adb/shell-launcher.ts';
 import { AdbDeviceTracker } from '../adb/tracker.ts';
@@ -15,12 +25,20 @@ import { DevicesView } from './devices.tsx';
 import { applyEditEvent, type TextFieldState } from './input-utils.ts';
 import { LogcatView } from './logcat.tsx';
 import { MonitorView } from './monitor.tsx';
+import { PairView, type PairMode } from './pair.tsx';
 import { ScreenView } from './screen.tsx';
 import { ShellView, type ShellCommandRecord } from './shell.tsx';
 
-export type ActiveTab = 'devices' | 'screen' | 'logcat' | 'monitor' | 'shell';
+export type ActiveTab = 'devices' | 'pair' | 'screen' | 'logcat' | 'monitor' | 'shell';
 
-const TAB_ORDER: readonly ActiveTab[] = ['devices', 'screen', 'logcat', 'monitor', 'shell'];
+const TAB_ORDER: readonly ActiveTab[] = [
+  'devices',
+  'pair',
+  'screen',
+  'logcat',
+  'monitor',
+  'shell',
+];
 
 interface ToastBanner {
   readonly text: string;
@@ -54,6 +72,23 @@ export class TadbApp {
   #screenSaving = false;
   #screenError: string | null = null;
   #screenSavedPath: string | null = null;
+
+  // Wireless pairing (QR + IP) state & managed mDNS watcher
+  #pairMode: PairMode = 'qr';
+  #qrCredentials: QrPairingCredentials | null = null;
+  #qrBlobId: string | null = null;
+  #qrGenerating = false;
+  #qrWatcher: QrPairingWatcher | null = null;
+  #qrState: QrPairingState = {
+    stage: 'idle',
+    message: '准备启动无线配对监听…',
+  };
+  #pairAddrInput: TextFieldState = { text: '', cursor: 0 };
+  #pairCodeInput: TextFieldState = { text: '', cursor: 0 };
+  #connectAddrInput: TextFieldState = { text: '', cursor: 0 };
+  #ipBusy: 'pair' | 'connect' | null = null;
+  #ipResult: { readonly text: string; readonly tone: 'success' | 'error' } | null = null;
+  #discoveredServices: MdnsService[] = [];
 
   // Logcat state & managed subprocess
   #logcatStream: LogcatStream | null = null;
@@ -131,6 +166,8 @@ export class TadbApp {
           } else if (this.#activeTab === 'devices') {
             void this.#refreshPackages();
             void this.#refreshAllBatteries();
+          } else if (this.#activeTab === 'pair') {
+            void this.#refreshMdnsServices();
           }
         }
       }
@@ -146,6 +183,7 @@ export class TadbApp {
     process.off('SIGTERM', this.#onSignal);
     this.#stopLogcat();
     this.#stopMonitor();
+    this.#stopQrPairing();
     this.#tracker.stop();
     try {
       await this.#surface.close({ keep: false });
@@ -253,6 +291,9 @@ export class TadbApp {
     if (prev === 'monitor' && tab !== 'monitor') {
       this.#stopMonitor();
     }
+    if (prev === 'pair' && tab !== 'pair') {
+      this.#stopQrPairing();
+    }
 
     if (tab === 'screen' && !this.#screenBlobId && !this.#screenLoading) {
       void this.#refreshScreen();
@@ -260,8 +301,200 @@ export class TadbApp {
       this.#startLogcat();
     } else if (tab === 'monitor') {
       this.#startMonitor();
+    } else if (tab === 'pair') {
+      if (this.#pairMode === 'qr') {
+        void this.#startQrPairing();
+      } else {
+        void this.#refreshMdnsServices();
+      }
     }
     this.render();
+  }
+
+  async #startQrPairing(): Promise<void> {
+    this.#stopQrPairing();
+    if (this.#disposed) return;
+
+    this.#qrGenerating = true;
+    this.#qrBlobId = null;
+    const creds = createQrPairingSession();
+    this.#qrCredentials = creds;
+    this.#qrState = {
+      stage: 'idle',
+      message: '正在生成二维码…',
+    };
+    this.render();
+
+    try {
+      const png = await generateQrPng(creds.payload);
+      if (this.#disposed || this.#qrCredentials !== creds) return;
+      this.#qrBlobId = this.#session.blob(png, 'image/png');
+      this.#qrGenerating = false;
+
+      const watcher = new QrPairingWatcher({
+        client: this.#client,
+        credentials: creds,
+        intervalMs: 1200,
+        onState: (nextState) => {
+          if (this.#disposed || this.#qrWatcher !== watcher) return;
+          this.#qrState = nextState;
+          if (nextState.stage === 'paired') {
+            this.#banner = { text: nextState.message, tone: 'success' };
+          } else if (nextState.stage === 'error') {
+            this.#banner = { text: nextState.message, tone: 'error' };
+          }
+          this.render();
+        },
+        onDiscoveredConnectServices: (services) => {
+          if (this.#disposed || this.#qrWatcher !== watcher) return;
+          this.#discoveredServices = services;
+          this.render();
+        },
+      });
+      this.#qrWatcher = watcher;
+      watcher.start();
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#qrGenerating = false;
+      this.#qrState = {
+        stage: 'error',
+        message: `二维码生成失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    this.render();
+  }
+
+  #stopQrPairing(): void {
+    if (this.#qrWatcher) {
+      this.#qrWatcher.stop();
+      this.#qrWatcher = null;
+    }
+  }
+
+  async #refreshMdnsServices(): Promise<void> {
+    try {
+      const all = await this.#client.mdnsServices();
+      if (this.#disposed) return;
+      this.#discoveredServices = all.filter((s) =>
+        s.serviceType.includes('_adb-tls-connect._tcp'),
+      );
+      this.render();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async #submitIpPair(): Promise<void> {
+    let addr: ReturnType<typeof normalizeHostPort>;
+    let code: string;
+    try {
+      addr = normalizeHostPort(this.#pairAddrInput.text);
+      code = normalizePairingCode(this.#pairCodeInput.text);
+    } catch (err) {
+      this.#ipResult = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+      this.render();
+      return;
+    }
+
+    this.#ipBusy = 'pair';
+    this.#ipResult = null;
+    this.render();
+
+    try {
+      const res = await this.#client.pair(addr.address, code);
+      if (this.#disposed) return;
+      const output = `${res.stdout}\n${res.stderr}`.trim();
+      if (res.exitCode !== 0 || /failed/i.test(output)) {
+        this.#ipResult = {
+          text: `配对失败：${output || `exit ${res.exitCode}`}`,
+          tone: 'error',
+        };
+      } else {
+        this.#pairCodeInput = { text: '', cursor: 0 };
+        // Auto-discover and connect to the same host's `_adb-tls-connect._tcp` port if available
+        let autoConnected: string | null = null;
+        try {
+          const services = await this.#client.mdnsServices();
+          this.#discoveredServices = services.filter((s) =>
+            s.serviceType.includes('_adb-tls-connect._tcp'),
+          );
+          const match = this.#discoveredServices.find((s) => s.host === addr.host);
+          if (match) {
+            const connRes = await this.#client.connect(match.address);
+            if (connRes.exitCode === 0) {
+              autoConnected = match.address;
+            }
+          }
+        } catch {
+          // Ignore optional auto-connect failure
+        }
+
+        const msg = autoConnected
+          ? `配对并自动连接成功：${autoConnected}`
+          : `配对成功（${addr.address}）：${output || '请在下方直接连接或等待自动上线'}`;
+        this.#ipResult = { text: msg, tone: 'success' };
+        this.#banner = { text: msg, tone: 'success' };
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#ipResult = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+    } finally {
+      if (!this.#disposed) {
+        this.#ipBusy = null;
+        this.render();
+      }
+    }
+  }
+
+  async #submitIpConnect(addrOverride?: string): Promise<void> {
+    let addr: ReturnType<typeof normalizeHostPort>;
+    try {
+      addr = normalizeHostPort(addrOverride ?? this.#connectAddrInput.text, 5555);
+    } catch (err) {
+      this.#ipResult = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+      this.render();
+      return;
+    }
+
+    this.#ipBusy = 'connect';
+    this.#ipResult = null;
+    this.render();
+
+    try {
+      const res = await this.#client.connect(addr.address);
+      if (this.#disposed) return;
+      const output = `${res.stdout}\n${res.stderr}`.trim();
+      if (res.exitCode !== 0 || /failed|unable|refused/i.test(output)) {
+        this.#ipResult = {
+          text: `连接失败：${output || `exit ${res.exitCode}`}`,
+          tone: 'error',
+        };
+      } else {
+        const msg = `已连接无线设备：${addr.address}`;
+        this.#ipResult = { text: msg, tone: 'success' };
+        this.#banner = { text: msg, tone: 'success' };
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#ipResult = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+    } finally {
+      if (!this.#disposed) {
+        this.#ipBusy = null;
+        this.render();
+      }
+    }
   }
 
   #startLogcat(): void {
@@ -623,6 +856,14 @@ export class TadbApp {
               </badge>
               <button
                 size="sm"
+                variant="default"
+                icon="broadcast"
+                onClick={() => this.#switchTab('pair')}
+              >
+                无线配对
+              </button>
+              <button
+                size="sm"
                 variant="quiet"
                 keys={['q']}
                 onClick={() => void this.dispose()}
@@ -686,6 +927,7 @@ export class TadbApp {
             active={this.#activeTab}
             items={[
               { id: 'devices', label: '设备与应用' },
+              { id: 'pair', label: '无线配对' },
               { id: 'screen', label: '截屏预览' },
               { id: 'logcat', label: 'Logcat' },
               { id: 'monitor', label: '性能监控' },
@@ -694,6 +936,7 @@ export class TadbApp {
             onSelect={(ev) => {
               if (
                 ev.item === 'devices' ||
+                ev.item === 'pair' ||
                 ev.item === 'screen' ||
                 ev.item === 'logcat' ||
                 ev.item === 'monitor' ||
@@ -733,6 +976,60 @@ export class TadbApp {
                 this.render();
               }}
               onRestartApp={(pkg) => void this.#runAppAction('restart', pkg)}
+            />
+          ) : this.#activeTab === 'pair' ? (
+            <PairView
+              mode={this.#pairMode}
+              qrCredentials={this.#qrCredentials}
+              qrBlobId={this.#qrBlobId}
+              qrState={this.#qrState}
+              qrGenerating={this.#qrGenerating}
+              pairAddrInput={this.#pairAddrInput}
+              pairCodeInput={this.#pairCodeInput}
+              connectAddrInput={this.#connectAddrInput}
+              ipBusy={this.#ipBusy}
+              ipResult={this.#ipResult}
+              discoveredServices={this.#discoveredServices}
+              onChangeMode={(mode) => {
+                if (this.#pairMode === mode) return;
+                this.#pairMode = mode;
+                this.#ipResult = null;
+                if (mode === 'qr') {
+                  void this.#startQrPairing();
+                } else {
+                  this.#stopQrPairing();
+                  void this.#refreshMdnsServices();
+                }
+                this.render();
+              }}
+              onRegenerateQr={() => void this.#startQrPairing()}
+              onEditPairAddr={(ev) => {
+                this.#pairAddrInput = applyEditEvent(this.#pairAddrInput, ev);
+                this.render();
+              }}
+              onClearPairAddr={() => {
+                this.#pairAddrInput = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onEditPairCode={(ev) => {
+                this.#pairCodeInput = applyEditEvent(this.#pairCodeInput, ev);
+                this.render();
+              }}
+              onClearPairCode={() => {
+                this.#pairCodeInput = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onSubmitIpPair={() => void this.#submitIpPair()}
+              onEditConnectAddr={(ev) => {
+                this.#connectAddrInput = applyEditEvent(this.#connectAddrInput, ev);
+                this.render();
+              }}
+              onClearConnectAddr={() => {
+                this.#connectAddrInput = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onSubmitConnect={(addr) => void this.#submitIpConnect(addr)}
+              onRefreshMdns={() => void this.#refreshMdnsServices()}
             />
           ) : this.#activeTab === 'screen' ? (
             <ScreenView

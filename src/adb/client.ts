@@ -1,4 +1,5 @@
 import { resolveAdbBinary } from '../env.ts';
+import { parseMdnsServices, type MdnsService } from './pairing.ts';
 import {
   parseBatteryInfo,
   parseDevicesLong,
@@ -127,6 +128,26 @@ export class AdbClient {
       throw new Error(res.stderr.trim() || `adb devices -l exited with ${res.exitCode}`);
     }
     return parseDevicesLong(res.stdout);
+  }
+
+  async pair(address: string, code: string): Promise<AdbCommandResult> {
+    return this.execHost(['pair', address, code], { timeoutMs: 20_000 });
+  }
+
+  async connect(address: string): Promise<AdbCommandResult> {
+    return this.execHost(['connect', address], { timeoutMs: 15_000 });
+  }
+
+  async disconnect(address: string): Promise<AdbCommandResult> {
+    return this.execHost(['disconnect', address], { timeoutMs: 10_000 });
+  }
+
+  async mdnsServices(): Promise<MdnsService[]> {
+    const res = await this.execHost(['mdns', 'services'], { timeoutMs: 5_000 });
+    if (res.exitCode !== 0) {
+      return [];
+    }
+    return parseMdnsServices(res.stdout);
   }
 
   /**
