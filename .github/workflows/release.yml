@@ -39,13 +39,13 @@ jobs:
           - os: darwin
             arch: arm64
             target: bun-darwin-arm64
-            runner: macos-14
+            runner: macos-latest
             ext: ""
             archive: tar.gz
           - os: darwin
             arch: x64
             target: bun-darwin-x64
-            runner: macos-14
+            runner: macos-latest
             ext: ""
             archive: tar.gz
           - os: linux
