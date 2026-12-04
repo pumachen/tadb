@@ -14,16 +14,19 @@
 
 ## 安装
 
-### 方式一：使用 GitHub Releases 预编译包（推荐，零依赖）
+### 方式一：一行命令安装预编译包（推荐，零依赖）
 
-在仓库的 GitHub Releases 页面下载对应平台的压缩包（内置独立可执行文件与 `tern-plugin/`）：
+**macOS / Linux：**
 
-- macOS Apple Silicon：`tadb-darwin-arm64.tar.gz`
-- macOS Intel：`tadb-darwin-x64.tar.gz`
-- Linux x64 / ARM64：`tadb-linux-x64.tar.gz` / `tadb-linux-arm64.tar.gz`
-- Windows x64：`tadb-windows-x64.zip`
+```bash
+curl -fsSL https://raw.githubusercontent.com/pumachen/tadb/main/install.sh | bash
+```
 
-解压后将 `tadb`（或 `tadb.exe`）放到系统 `PATH` 目录即可使用。
+**Windows(PowerShell)**
+
+```ps1
+irm https://raw.githubusercontent.com/pumachen/tadb/main/install.ps1 | iex
+```
 
 ### 方式二：使用仓库内置安装脚本
 
