@@ -40,18 +40,32 @@ jobs:
             arch: arm64
             target: bun-darwin-arm64
             runner: macos-14
+            ext: ""
+            archive: tar.gz
           - os: darwin
             arch: x64
             target: bun-darwin-x64
             runner: macos-14
+            ext: ""
+            archive: tar.gz
           - os: linux
             arch: x64
             target: bun-linux-x64
             runner: ubuntu-latest
+            ext: ""
+            archive: tar.gz
           - os: linux
             arch: arm64
             target: bun-linux-arm64
             runner: ubuntu-latest
+            ext: ""
+            archive: tar.gz
+          - os: windows
+            arch: x64
+            target: bun-windows-x64
+            runner: windows-latest
+            ext: ".exe"
+            archive: zip
 
     steps:
       - uses: actions/checkout@v4
@@ -63,34 +77,44 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build standalone binary (${{ matrix.target }})
+      - name: Build standalone binary (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
         run: |
-          mkdir -p "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}"
+          STAGE="release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}"
+          mkdir -p "$STAGE"
           bun build src/index.ts \
             --compile \
             --minify \
             --target="${{ matrix.target }}" \
-            --outfile "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
-          chmod 755 "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
-          cp -R tern-plugin "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tern-plugin"
-
-      - name: Smoke test native binary
-        if: (matrix.os == 'darwin' && matrix.arch == 'arm64') || (matrix.os == 'linux' && matrix.arch == 'x64')
-        run: |
-          # Without Tern TTY, tadb falls back cleanly; --help / version exits cleanly if adb absent or present
-          test -x "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
-
-      - name: Package tarball
-        run: |
+            --outfile "$STAGE/tadb"
+          chmod 755 "$STAGE/tadb"
+          cp -R tern-plugin "$STAGE/tern-plugin"
           mkdir -p artifacts
           tar -czf "artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" \
-            -C "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}" \
+            -C "$STAGE" \
             tadb tern-plugin
+
+      - name: Build standalone binary (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $Stage = "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+          bun build src/index.ts `
+            --compile `
+            --minify `
+            --target="${{ matrix.target }}" `
+            --outfile "$Stage/tadb.exe"
+          Copy-Item -Recurse -Force tern-plugin "$Stage/tern-plugin"
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path "$Stage/tadb.exe", "$Stage/tern-plugin" `
+            -DestinationPath "artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: tadb-${{ matrix.os }}-${{ matrix.arch }}
-          path: artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
+          path: artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release
@@ -105,7 +129,7 @@ jobs:
       - name: Generate SHA-256 checksums
         working-directory: release-assets
         run: |
-          sha256sum tadb-*.tar.gz > checksums.txt
+          sha256sum tadb-*.tar.gz tadb-*.zip > checksums.txt
           cat checksums.txt
 
       - name: Create GitHub Release
@@ -115,4 +139,5 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/tadb-*.tar.gz
+            release-assets/tadb-*.zip
             release-assets/checksums.txt

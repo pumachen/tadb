@@ -31,6 +31,7 @@ export function normalizeApkPath(
   rawInput: string,
   cwd: string = process.cwd(),
   homeDir: string = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
 ): string {
   let cleaned = rawInput.trim();
   if (!cleaned) {
@@ -44,16 +45,22 @@ export function normalizeApkPath(
     cleaned = cleaned.slice(1, -1).trim();
   }
 
-  // Unescape Finder/shell backslash-escaped spaces and common punctuation
-  cleaned = cleaned.replace(/\\([ ()[\]'"])/g, '$1');
+  // Unescape POSIX Finder/shell backslash-escaped spaces & punctuation (never mangle Windows paths)
+  if (platform !== 'win32') {
+    cleaned = cleaned.replace(/\\([ ()[\]'"])/g, '$1');
+  }
 
   if (cleaned === '~') {
     cleaned = homeDir;
-  } else if (cleaned.startsWith('~/')) {
-    cleaned = path.join(homeDir, cleaned.slice(2));
+  } else if (cleaned.startsWith('~/') || (platform === 'win32' && cleaned.startsWith('~\\'))) {
+    cleaned =
+      platform === 'win32'
+        ? path.win32.join(homeDir, cleaned.slice(2))
+        : path.join(homeDir, cleaned.slice(2));
   }
 
-  const resolved = path.resolve(cwd, cleaned);
+  const resolved =
+    platform === 'win32' ? path.win32.resolve(cwd, cleaned) : path.resolve(cwd, cleaned);
   if (!resolved.toLowerCase().endsWith('.apk')) {
     throw new Error(`文件不是 .apk 安装包：${resolved}`);
   }

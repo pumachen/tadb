@@ -23,8 +23,16 @@ describe('APK installer helpers', () => {
     ).toBe('/Users/dev/Downloads/game.APK');
 
     expect(
-      normalizeApkPath('./build/app.apk', '/work', '/Users/dev'),
+      normalizeApkPath('./build/app.apk', '/work', '/Users/dev', 'darwin'),
     ).toBe('/work/build/app.apk');
+
+    expect(
+      normalizeApkPath('"C:\\Users\\dev\\My App\\app-release.apk"', 'C:\\work', 'C:\\Users\\dev', 'win32'),
+    ).toBe('C:\\Users\\dev\\My App\\app-release.apk');
+
+    expect(
+      normalizeApkPath('~\\Downloads\\game.apk', 'C:\\work', 'C:\\Users\\dev', 'win32'),
+    ).toBe('C:\\Users\\dev\\Downloads\\game.apk');
   });
 
   test('normalizeApkPath rejects empty or non-apk paths', () => {

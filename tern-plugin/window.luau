@@ -13,7 +13,32 @@ local state = {
 	in_flight = false,
 }
 
+local function is_windows(): boolean
+	return os.getenv("OS") == "Windows_NT" or (os.getenv("LOCALAPPDATA") ~= nil and os.getenv("HOME") == nil)
+end
+
 local function build_env(): { [string]: string }
+	if is_windows() then
+		local base_path = os.getenv("PATH") or os.getenv("Path") or ""
+		local local_app = os.getenv("LOCALAPPDATA") or ""
+		local user_profile = os.getenv("USERPROFILE") or ""
+		local extra = {}
+		if local_app ~= "" then
+			table.insert(extra, local_app .. "\\tadb\\bin")
+			table.insert(extra, local_app .. "\\Android\\Sdk\\platform-tools")
+		end
+		if user_profile ~= "" then
+			table.insert(extra, user_profile .. "\\.bun\\bin")
+			table.insert(extra, user_profile .. "\\.local\\bin")
+		end
+		if base_path ~= "" then
+			table.insert(extra, base_path)
+		end
+		return {
+			PATH = table.concat(extra, ";"),
+		}
+	end
+
 	local home = os.getenv("HOME") or ""
 	local base_path = os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
 	local extra = {

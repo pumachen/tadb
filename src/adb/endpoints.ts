@@ -74,9 +74,14 @@ export function parseDeviceWlanIp(output: string): string | null {
 
 export function resolveConfigDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): string {
   if (env['TADB_CONFIG_DIR']) {
     return env['TADB_CONFIG_DIR'];
+  }
+  if (platform === 'win32') {
+    const base = env['APPDATA'] || env['LOCALAPPDATA'] || os.homedir();
+    return path.win32.join(base, 'tadb');
   }
   return path.join(os.homedir(), '.config', 'tadb');
 }

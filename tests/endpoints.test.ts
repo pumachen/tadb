@@ -6,6 +6,7 @@ import {
   combineHostAndPort,
   parseDeviceWlanIp,
   RecentEndpointsStore,
+  resolveConfigDir,
 } from '../src/adb/endpoints.ts';
 
 describe('IP & port connection helpers', () => {
@@ -99,5 +100,15 @@ describe('IP & port connection helpers', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test('resolveConfigDir uses APPDATA on Windows and respects TADB_CONFIG_DIR', () => {
+    expect(
+      resolveConfigDir({ APPDATA: 'C:\\Users\\dev\\AppData\\Roaming' }, 'win32'),
+    ).toBe('C:\\Users\\dev\\AppData\\Roaming\\tadb');
+
+    expect(
+      resolveConfigDir({ TADB_CONFIG_DIR: 'D:\\custom-tadb' }, 'win32'),
+    ).toBe('D:\\custom-tadb');
   });
 });
