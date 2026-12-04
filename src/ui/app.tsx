@@ -2,6 +2,11 @@ import path from 'node:path';
 import type { EditEvent, Renderable, Session, Surface } from '@stencil-hq/tern';
 import { AdbClient } from '../adb/client.ts';
 import {
+  combineHostAndPort,
+  RecentEndpointsStore,
+  type RecentEndpoint,
+} from '../adb/endpoints.ts';
+import {
   filterLogEntries,
   LogcatStream,
   type LogEntry,
@@ -50,6 +55,7 @@ export class TadbApp {
   readonly #surface: Surface;
   readonly #client: AdbClient;
   readonly #tracker: AdbDeviceTracker;
+  readonly #endpointsStore = new RecentEndpointsStore();
 
   #devices: AdbDevice[] = [];
   #selectedSerial: string | null = null;
@@ -63,6 +69,7 @@ export class TadbApp {
   #packagesLoading = false;
   #packagesError: string | null = null;
   #appActionBusy: string | null = null;
+  #deviceActionBusy: string | null = null;
   #confirmClearPkg: string | null = null;
 
   #screenBytes: Uint8Array | null = null;
@@ -73,8 +80,8 @@ export class TadbApp {
   #screenError: string | null = null;
   #screenSavedPath: string | null = null;
 
-  // Wireless pairing (QR + IP) state & managed mDNS watcher
-  #pairMode: PairMode = 'qr';
+  // Wireless connection & pairing (IP+Port / QR / Pairing Code) state
+  #pairMode: PairMode = 'connect';
   #qrCredentials: QrPairingCredentials | null = null;
   #qrBlobId: string | null = null;
   #qrGenerating = false;
@@ -85,9 +92,11 @@ export class TadbApp {
   };
   #pairAddrInput: TextFieldState = { text: '', cursor: 0 };
   #pairCodeInput: TextFieldState = { text: '', cursor: 0 };
-  #connectAddrInput: TextFieldState = { text: '', cursor: 0 };
-  #ipBusy: 'pair' | 'connect' | null = null;
+  #connectIpInput: TextFieldState = { text: '', cursor: 0 };
+  #connectPortInput: TextFieldState = { text: '5555', cursor: 4 };
+  #ipBusy: 'pair' | 'connect' | 'disconnect' | null = null;
   #ipResult: { readonly text: string; readonly tone: 'success' | 'error' } | null = null;
+  #recentEndpoints: RecentEndpoint[] = [];
   #discoveredServices: MdnsService[] = [];
 
   // Logcat state & managed subprocess
@@ -138,6 +147,7 @@ export class TadbApp {
     process.on('SIGINT', this.#onSignal);
     process.on('SIGTERM', this.#onSignal);
     this.#tracker.start();
+    void this.#loadRecentEndpoints();
     this.render();
   }
 
@@ -194,6 +204,14 @@ export class TadbApp {
       await this.#session.close();
     } catch {
       // Ignore teardown errors
+    }
+  }
+
+  async #loadRecentEndpoints(): Promise<void> {
+    const items = await this.#endpointsStore.load();
+    if (!this.#disposed) {
+      this.#recentEndpoints = items;
+      this.render();
     }
   }
 
@@ -280,6 +298,22 @@ export class TadbApp {
     this.#screenSavedPath = null;
   }
 
+  #openWirelessTab(mode: PairMode): void {
+    this.#pairMode = mode;
+    this.#ipResult = null;
+    if (this.#activeTab !== 'pair') {
+      this.#switchTab('pair');
+      return;
+    }
+    if (mode === 'qr') {
+      void this.#startQrPairing();
+    } else {
+      this.#stopQrPairing();
+      void this.#refreshMdnsServices();
+    }
+    this.render();
+  }
+
   #switchTab(tab: ActiveTab): void {
     if (this.#activeTab === tab) return;
     const prev = this.#activeTab;
@@ -340,6 +374,19 @@ export class TadbApp {
           this.#qrState = nextState;
           if (nextState.stage === 'paired') {
             this.#banner = { text: nextState.message, tone: 'success' };
+            if (nextState.connectedAddress) {
+              try {
+                const ep = normalizeHostPort(nextState.connectedAddress);
+                void this.#endpointsStore.record(ep).then((items) => {
+                  if (!this.#disposed) {
+                    this.#recentEndpoints = items;
+                    this.render();
+                  }
+                });
+              } catch {
+                // Ignore
+              }
+            }
           } else if (nextState.stage === 'error') {
             this.#banner = { text: nextState.message, tone: 'error' };
           }
@@ -414,7 +461,6 @@ export class TadbApp {
         };
       } else {
         this.#pairCodeInput = { text: '', cursor: 0 };
-        // Auto-discover and connect to the same host's `_adb-tls-connect._tcp` port if available
         let autoConnected: string | null = null;
         try {
           const services = await this.#client.mdnsServices();
@@ -426,6 +472,11 @@ export class TadbApp {
             const connRes = await this.#client.connect(match.address);
             if (connRes.exitCode === 0) {
               autoConnected = match.address;
+              this.#recentEndpoints = await this.#endpointsStore.record({
+                host: match.host,
+                port: match.port,
+                address: match.address,
+              });
             }
           }
         } catch {
@@ -434,7 +485,7 @@ export class TadbApp {
 
         const msg = autoConnected
           ? `配对并自动连接成功：${autoConnected}`
-          : `配对成功（${addr.address}）：${output || '请在下方直接连接或等待自动上线'}`;
+          : `配对成功（${addr.address}）：${output || '请切至“IP 与端口连接”输入连接端口或等待自动上线'}`;
         this.#ipResult = { text: msg, tone: 'success' };
         this.#banner = { text: msg, tone: 'success' };
       }
@@ -453,9 +504,11 @@ export class TadbApp {
   }
 
   async #submitIpConnect(addrOverride?: string): Promise<void> {
-    let addr: ReturnType<typeof normalizeHostPort>;
+    let target: ReturnType<typeof combineHostAndPort>;
     try {
-      addr = normalizeHostPort(addrOverride ?? this.#connectAddrInput.text, 5555);
+      target = addrOverride
+        ? normalizeHostPort(addrOverride, 5555)
+        : combineHostAndPort(this.#connectIpInput.text, this.#connectPortInput.text, 5555);
     } catch (err) {
       this.#ipResult = {
         text: err instanceof Error ? err.message : String(err),
@@ -470,16 +523,22 @@ export class TadbApp {
     this.render();
 
     try {
-      const res = await this.#client.connect(addr.address);
+      const res = await this.#client.connect(target.address);
       if (this.#disposed) return;
       const output = `${res.stdout}\n${res.stderr}`.trim();
-      if (res.exitCode !== 0 || /failed|unable|refused/i.test(output)) {
+      if (res.exitCode !== 0 || /failed|unable|refused|cannot/i.test(output)) {
         this.#ipResult = {
           text: `连接失败：${output || `exit ${res.exitCode}`}`,
           tone: 'error',
         };
       } else {
-        const msg = `已连接无线设备：${addr.address}`;
+        this.#connectIpInput = { text: target.host, cursor: target.host.length };
+        this.#connectPortInput = {
+          text: String(target.port),
+          cursor: String(target.port).length,
+        };
+        this.#recentEndpoints = await this.#endpointsStore.record(target);
+        const msg = `已连接无线设备：${target.address}`;
         this.#ipResult = { text: msg, tone: 'success' };
         this.#banner = { text: msg, tone: 'success' };
       }
@@ -492,6 +551,123 @@ export class TadbApp {
     } finally {
       if (!this.#disposed) {
         this.#ipBusy = null;
+        this.render();
+      }
+    }
+  }
+
+  async #submitIpDisconnect(addrOverride?: string): Promise<void> {
+    let address: string;
+    try {
+      if (addrOverride) {
+        address = addrOverride;
+      } else {
+        const target = combineHostAndPort(
+          this.#connectIpInput.text,
+          this.#connectPortInput.text,
+          5555,
+        );
+        address = target.address;
+      }
+    } catch (err) {
+      this.#ipResult = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+      this.render();
+      return;
+    }
+
+    this.#ipBusy = 'disconnect';
+    this.#deviceActionBusy = `disconnect:${address}`;
+    this.#ipResult = null;
+    this.render();
+
+    try {
+      const res = await this.#client.disconnect(address);
+      if (this.#disposed) return;
+      const output = `${res.stdout}\n${res.stderr}`.trim();
+      if (res.exitCode !== 0 || /error|no such device/i.test(output)) {
+        const msg = `断开失败：${output || `exit ${res.exitCode}`}`;
+        this.#ipResult = { text: msg, tone: 'error' };
+        this.#banner = { text: msg, tone: 'error' };
+      } else {
+        const msg = `已断开无线连接：${address}`;
+        this.#ipResult = { text: msg, tone: 'success' };
+        this.#banner = { text: msg, tone: 'success' };
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#ipResult = { text: msg, tone: 'error' };
+      this.#banner = { text: msg, tone: 'error' };
+    } finally {
+      if (!this.#disposed) {
+        this.#ipBusy = null;
+        this.#deviceActionBusy = null;
+        this.render();
+      }
+    }
+  }
+
+  async #enableWirelessFromUsb(serial: string): Promise<void> {
+    this.#deviceActionBusy = `tcpip:${serial}`;
+    this.render();
+
+    try {
+      const ip = await this.#client.getDeviceWlanIp(serial);
+      if (this.#disposed) return;
+      if (!ip) {
+        this.#banner = {
+          text: `未检测到设备 ${serial} 的 Wi-Fi IP，请确认设备已连接同一局域网`,
+          tone: 'error',
+        };
+        return;
+      }
+
+      const tcpRes = await this.#client.enableTcpip(serial, 5555);
+      if (this.#disposed) return;
+      if (tcpRes.exitCode !== 0) {
+        this.#banner = {
+          text: `开启 tcpip:5555 失败：${tcpRes.stderr.trim() || tcpRes.stdout.trim()}`,
+          tone: 'error',
+        };
+        return;
+      }
+
+      // Brief pause for adbd on device to restart in TCP mode
+      await new Promise((r) => setTimeout(r, 800));
+      if (this.#disposed) return;
+
+      const address = `${ip}:5555`;
+      const connRes = await this.#client.connect(address);
+      if (this.#disposed) return;
+      const out = `${connRes.stdout}\n${connRes.stderr}`.trim();
+      if (connRes.exitCode !== 0 || /failed|unable|refused/i.test(out)) {
+        this.#banner = {
+          text: `已开启 tcpip:5555，但连接 ${address} 失败：${out}`,
+          tone: 'warning',
+        };
+      } else {
+        const dev = this.#devices.find((d) => d.serial === serial);
+        this.#recentEndpoints = await this.#endpointsStore.record(
+          { host: ip, port: 5555, address },
+          dev?.model,
+        );
+        this.#banner = {
+          text: `已开启无线调试并连接：${address}（现在可安全拔掉 USB 线）`,
+          tone: 'success',
+        };
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#banner = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+    } finally {
+      if (!this.#disposed) {
+        this.#deviceActionBusy = null;
         this.render();
       }
     }
@@ -857,10 +1033,18 @@ export class TadbApp {
               <button
                 size="sm"
                 variant="default"
-                icon="broadcast"
-                onClick={() => this.#switchTab('pair')}
+                icon="link"
+                onClick={() => this.#openWirelessTab('connect')}
               >
-                无线配对
+                IP 连接
+              </button>
+              <button
+                size="sm"
+                variant="default"
+                icon="broadcast"
+                onClick={() => this.#openWirelessTab('qr')}
+              >
+                扫码配对
               </button>
               <button
                 size="sm"
@@ -927,7 +1111,7 @@ export class TadbApp {
             active={this.#activeTab}
             items={[
               { id: 'devices', label: '设备与应用' },
-              { id: 'pair', label: '无线配对' },
+              { id: 'pair', label: '无线连接与配对' },
               { id: 'screen', label: '截屏预览' },
               { id: 'logcat', label: 'Logcat' },
               { id: 'monitor', label: '性能监控' },
@@ -957,8 +1141,12 @@ export class TadbApp {
               packagesLoading={this.#packagesLoading}
               packagesError={this.#packagesError}
               appActionBusy={this.#appActionBusy}
+              deviceActionBusy={this.#deviceActionBusy}
               confirmClearPkg={this.#confirmClearPkg}
               onSelectDevice={(serial) => this.#selectDevice(serial)}
+              onOpenIpConnect={() => this.#openWirelessTab('connect')}
+              onEnableWireless={(serial) => void this.#enableWirelessFromUsb(serial)}
+              onDisconnectDevice={(serial) => void this.#submitIpDisconnect(serial)}
               onRefreshPackages={() => void this.#refreshPackages()}
               onSelectPackage={(pkg) => {
                 this.#selectedPackage = pkg;
@@ -986,22 +1174,13 @@ export class TadbApp {
               qrGenerating={this.#qrGenerating}
               pairAddrInput={this.#pairAddrInput}
               pairCodeInput={this.#pairCodeInput}
-              connectAddrInput={this.#connectAddrInput}
+              connectIpInput={this.#connectIpInput}
+              connectPortInput={this.#connectPortInput}
               ipBusy={this.#ipBusy}
               ipResult={this.#ipResult}
+              recentEndpoints={this.#recentEndpoints}
               discoveredServices={this.#discoveredServices}
-              onChangeMode={(mode) => {
-                if (this.#pairMode === mode) return;
-                this.#pairMode = mode;
-                this.#ipResult = null;
-                if (mode === 'qr') {
-                  void this.#startQrPairing();
-                } else {
-                  this.#stopQrPairing();
-                  void this.#refreshMdnsServices();
-                }
-                this.render();
-              }}
+              onChangeMode={(mode) => this.#openWirelessTab(mode)}
               onRegenerateQr={() => void this.#startQrPairing()}
               onEditPairAddr={(ev) => {
                 this.#pairAddrInput = applyEditEvent(this.#pairAddrInput, ev);
@@ -1020,15 +1199,32 @@ export class TadbApp {
                 this.render();
               }}
               onSubmitIpPair={() => void this.#submitIpPair()}
-              onEditConnectAddr={(ev) => {
-                this.#connectAddrInput = applyEditEvent(this.#connectAddrInput, ev);
+              onEditConnectIp={(ev) => {
+                this.#connectIpInput = applyEditEvent(this.#connectIpInput, ev);
                 this.render();
               }}
-              onClearConnectAddr={() => {
-                this.#connectAddrInput = { text: '', cursor: 0 };
+              onClearConnectIp={() => {
+                this.#connectIpInput = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onEditConnectPort={(ev) => {
+                this.#connectPortInput = applyEditEvent(this.#connectPortInput, ev);
+                this.render();
+              }}
+              onClearConnectPort={() => {
+                this.#connectPortInput = { text: '', cursor: 0 };
                 this.render();
               }}
               onSubmitConnect={(addr) => void this.#submitIpConnect(addr)}
+              onSubmitDisconnect={(addr) => void this.#submitIpDisconnect(addr)}
+              onRemoveRecentEndpoint={(address) => {
+                void this.#endpointsStore.remove(address).then((items) => {
+                  if (!this.#disposed) {
+                    this.#recentEndpoints = items;
+                    this.render();
+                  }
+                });
+              }}
               onRefreshMdns={() => void this.#refreshMdnsServices()}
             />
           ) : this.#activeTab === 'screen' ? (

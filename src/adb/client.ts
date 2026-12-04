@@ -1,4 +1,5 @@
 import { resolveAdbBinary } from '../env.ts';
+import { parseDeviceWlanIp } from './endpoints.ts';
 import { parseMdnsServices, type MdnsService } from './pairing.ts';
 import {
   parseBatteryInfo,
@@ -225,6 +226,25 @@ export class AdbClient {
       throw new Error(res.stderr.trim() || `dumpsys meminfo failed (exit ${res.exitCode})`);
     }
     return parseMemInfo(res.stdout);
+  }
+
+  async enableTcpip(serial: string, port = 5555): Promise<AdbCommandResult> {
+    return this.exec(serial, ['tcpip', String(port)], { timeoutMs: 10_000 });
+  }
+
+  async getDeviceWlanIp(serial: string): Promise<string | null> {
+    const wlanRes = await this.exec(
+      serial,
+      ['shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'],
+      { timeoutMs: 5_000 },
+    );
+    const fromWlan = parseDeviceWlanIp(wlanRes.stdout);
+    if (fromWlan) return fromWlan;
+
+    const routeRes = await this.exec(serial, ['shell', 'ip', 'route'], {
+      timeoutMs: 5_000,
+    });
+    return parseDeviceWlanIp(routeRes.stdout);
   }
 
   async #runText(args: readonly string[], timeoutMs: number): Promise<AdbCommandResult> {

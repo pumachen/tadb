@@ -10,8 +10,12 @@ export interface DevicesViewProps {
   readonly packagesLoading: boolean;
   readonly packagesError: string | null;
   readonly appActionBusy: string | null;
+  readonly deviceActionBusy: string | null;
   readonly confirmClearPkg: string | null;
   readonly onSelectDevice: (serial: string) => void;
+  readonly onOpenIpConnect: () => void;
+  readonly onEnableWireless: (serial: string) => void;
+  readonly onDisconnectDevice: (serial: string) => void;
   readonly onRefreshPackages: () => void;
   readonly onSelectPackage: (pkg: string) => void;
   readonly onForceStop: (pkg: string) => void;
@@ -59,6 +63,7 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
     packagesLoading,
     packagesError,
     appActionBusy,
+    deviceActionBusy,
     confirmClearPkg,
   } = props;
 
@@ -67,8 +72,16 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
       <empty
         icon="plug"
         title="未检测到 ADB 设备"
-        text="请通过 USB 连接设备或开启无线调试（host:track-devices 正在实时监听 127.0.0.1:5037）。"
-      />
+        text="请通过 USB 连接设备，或点击下方按钮通过 IP:端口 / 二维码连接无线设备。"
+      >
+        <button
+          variant="primary"
+          icon="link"
+          onClick={props.onOpenIpConnect}
+        >
+          通过 IP 和端口连接
+        </button>
+      </empty>
     );
   }
 
@@ -76,7 +89,24 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
 
   return (
     <col gap="md">
-      <section head="在线设备（点击切换目标）">
+      <section
+        head={
+          <row justify="between" align="center" gap="sm">
+            <text>
+              <span s="strong">在线设备</span>
+              <span s="muted">（点击切换目标）</span>
+            </text>
+            <button
+              size="sm"
+              variant="default"
+              icon="link"
+              onClick={props.onOpenIpConnect}
+            >
+              IP:端口连接
+            </button>
+          </row>
+        }
+      >
         <row gap="sm" wrap>
           {devices.map((dev) => {
             const isSelected = dev.serial === selectedSerial;
@@ -105,7 +135,36 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
                 max={{ w: '46ch' }}
                 onClick={() => props.onSelectDevice(dev.serial)}
               >
-                <rows lines={detailLines} />
+                <col gap="xs">
+                  <rows lines={detailLines} />
+                  {dev.connection === 'wifi' ? (
+                    <row justify="end">
+                      <button
+                        size="sm"
+                        variant="quiet"
+                        icon="slash"
+                        busy={deviceActionBusy === `disconnect:${dev.serial}`}
+                        disabled={deviceActionBusy !== null}
+                        onClick={() => props.onDisconnectDevice(dev.serial)}
+                      >
+                        断开无线
+                      </button>
+                    </row>
+                  ) : dev.connection === 'usb' && dev.state === 'device' ? (
+                    <row justify="end">
+                      <button
+                        size="sm"
+                        variant="quiet"
+                        icon="broadcast"
+                        busy={deviceActionBusy === `tcpip:${dev.serial}`}
+                        disabled={deviceActionBusy !== null}
+                        onClick={() => props.onEnableWireless(dev.serial)}
+                      >
+                        转无线 (:5555)
+                      </button>
+                    </row>
+                  ) : null}
+                </col>
               </card>
             );
           })}

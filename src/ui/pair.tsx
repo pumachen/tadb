@@ -1,4 +1,5 @@
 import type { EditEvent, JSX } from '@stencil-hq/tern';
+import type { RecentEndpoint } from '../adb/endpoints.ts';
 import type {
   MdnsService,
   QrPairingCredentials,
@@ -6,7 +7,7 @@ import type {
 } from '../adb/pairing.ts';
 import type { TextFieldState } from './input-utils.ts';
 
-export type PairMode = 'qr' | 'ip';
+export type PairMode = 'connect' | 'qr' | 'pair-code';
 
 export interface PairViewProps {
   readonly mode: PairMode;
@@ -16,9 +17,11 @@ export interface PairViewProps {
   readonly qrGenerating: boolean;
   readonly pairAddrInput: TextFieldState;
   readonly pairCodeInput: TextFieldState;
-  readonly connectAddrInput: TextFieldState;
-  readonly ipBusy: 'pair' | 'connect' | null;
+  readonly connectIpInput: TextFieldState;
+  readonly connectPortInput: TextFieldState;
+  readonly ipBusy: 'pair' | 'connect' | 'disconnect' | null;
   readonly ipResult: { readonly text: string; readonly tone: 'success' | 'error' } | null;
+  readonly recentEndpoints: readonly RecentEndpoint[];
   readonly discoveredServices: readonly MdnsService[];
   readonly onChangeMode: (mode: PairMode) => void;
   readonly onRegenerateQr: () => void;
@@ -27,9 +30,13 @@ export interface PairViewProps {
   readonly onEditPairCode: (ev: EditEvent) => void;
   readonly onClearPairCode: () => void;
   readonly onSubmitIpPair: () => void;
-  readonly onEditConnectAddr: (ev: EditEvent) => void;
-  readonly onClearConnectAddr: () => void;
+  readonly onEditConnectIp: (ev: EditEvent) => void;
+  readonly onClearConnectIp: () => void;
+  readonly onEditConnectPort: (ev: EditEvent) => void;
+  readonly onClearConnectPort: () => void;
   readonly onSubmitConnect: (addrOverride?: string) => void;
+  readonly onSubmitDisconnect: (addrOverride?: string) => void;
+  readonly onRemoveRecentEndpoint: (address: string) => void;
   readonly onRefreshMdns: () => void;
 }
 
@@ -60,9 +67,11 @@ export function PairView(props: PairViewProps): JSX.Element {
     qrGenerating,
     pairAddrInput,
     pairCodeInput,
-    connectAddrInput,
+    connectIpInput,
+    connectPortInput,
     ipBusy,
     ipResult,
+    recentEndpoints,
     discoveredServices,
   } = props;
 
@@ -73,11 +82,12 @@ export function PairView(props: PairViewProps): JSX.Element {
           variant="segmented"
           active={mode}
           items={[
+            { id: 'connect', label: 'IP 与端口连接' },
             { id: 'qr', label: '二维码配对 (Android 11+)' },
-            { id: 'ip', label: 'IP 配对码 / 直连' },
+            { id: 'pair-code', label: '配对码配对 (adb pair)' },
           ]}
           onSelect={(ev) => {
-            if (ev.item === 'qr' || ev.item === 'ip') {
+            if (ev.item === 'connect' || ev.item === 'qr' || ev.item === 'pair-code') {
               props.onChangeMode(ev.item);
             }
           }}
@@ -92,7 +102,135 @@ export function PairView(props: PairViewProps): JSX.Element {
         </button>
       </row>
 
-      {mode === 'qr' ? (
+      {ipResult && mode !== 'qr' ? (
+        <card
+          tone={ipResult.tone}
+          head={ipResult.text}
+          icon={ipResult.tone === 'success' ? 'check' : 'warn'}
+        />
+      ) : null}
+
+      {mode === 'connect' ? (
+        <col gap="md">
+          <card
+            head="通过 IP 和端口连接设备 (adb connect)"
+            icon="link"
+            meta="支持已配对无线调试端口或 tcpip:5555"
+          >
+            <col gap="sm">
+              <row gap="sm" align="start" wrap>
+                <field
+                  label="设备 IP / 主机名"
+                  hint="支持直接粘贴 192.168.1.42:41234 自动识别端口"
+                  grow={2}
+                  min={{ w: '30ch' }}
+                >
+                  <input
+                    key="ip-connect-host"
+                    icon="globe"
+                    mono
+                    clear
+                    sendable
+                    placeholder="192.168.1.42"
+                    text={connectIpInput.text}
+                    cursor={connectIpInput.cursor}
+                    onEdit={props.onEditConnectIp}
+                    onSend={() => props.onSubmitConnect()}
+                    onAction={{ clear: props.onClearConnectIp }}
+                  />
+                </field>
+
+                <field
+                  label="端口"
+                  hint="留空默认 5555"
+                  grow={1}
+                  min={{ w: '16ch' }}
+                  max={{ w: '24ch' }}
+                >
+                  <input
+                    key="ip-connect-port"
+                    icon="hash"
+                    mono
+                    clear
+                    sendable
+                    placeholder="5555"
+                    text={connectPortInput.text}
+                    cursor={connectPortInput.cursor}
+                    onEdit={props.onEditConnectPort}
+                    onSend={() => props.onSubmitConnect()}
+                    onAction={{ clear: props.onClearConnectPort }}
+                  />
+                </field>
+              </row>
+
+              <row justify="end" gap="xs">
+                <button
+                  variant="default"
+                  icon="slash"
+                  busy={ipBusy === 'disconnect'}
+                  disabled={ipBusy !== null}
+                  onClick={() => props.onSubmitDisconnect()}
+                >
+                  断开连接
+                </button>
+                <button
+                  variant="primary"
+                  icon="link"
+                  busy={ipBusy === 'connect'}
+                  disabled={ipBusy !== null}
+                  onClick={() => props.onSubmitConnect()}
+                >
+                  连接设备
+                </button>
+              </row>
+            </col>
+          </card>
+
+          <section head={`最近连接的无线地址 (${recentEndpoints.length})`}>
+            <table
+              empty="暂无历史连接记录，成功通过 IP:端口连接后会自动保存在此处方便一键重连。"
+              cols={[
+                { id: 'addr', head: 'IP:Port', mono: true, grow: 1, priority: 3 },
+                { id: 'time', head: '上次连接', mono: true, priority: 2 },
+                { id: 'connect', head: '重连', priority: 2 },
+                { id: 'remove', head: '移除', priority: 1 },
+              ]}
+              rows={recentEndpoints.map((ep) => ({
+                id: ep.address,
+                cells: {
+                  addr: ep.label ? `${ep.address} (${ep.label})` : ep.address,
+                  time: ep.lastConnectedAt.slice(0, 16).replace('T', ' '),
+                  connect: {
+                    button: {
+                      text: '连接',
+                      act: 'reconnect',
+                      icon: 'link',
+                      variant: 'primary',
+                      disabled: ipBusy !== null,
+                    },
+                  },
+                  remove: {
+                    button: {
+                      text: '删除',
+                      act: 'remove',
+                      icon: 'trash',
+                      variant: 'quiet',
+                    },
+                  },
+                },
+              }))}
+              onAction={{
+                reconnect: (ev) => {
+                  if (ev.item) props.onSubmitConnect(ev.item);
+                },
+                remove: (ev) => {
+                  if (ev.item) props.onRemoveRecentEndpoint(ev.item);
+                },
+              }}
+            />
+          </section>
+        </col>
+      ) : mode === 'qr' ? (
         <card
           head="扫码无线配对"
           icon="broadcast"
@@ -113,16 +251,21 @@ export function PairView(props: PairViewProps): JSX.Element {
           }
         >
           <col gap="sm">
-            <text tone={qrState.stage === 'error' ? 'error' : qrState.stage === 'paired' ? 'success' : undefined}>
+            <text
+              tone={
+                qrState.stage === 'error'
+                  ? 'error'
+                  : qrState.stage === 'paired'
+                    ? 'success'
+                    : undefined
+              }
+            >
               {qrState.message}
             </text>
 
             {qrBlobId ? (
               <row gap="md" align="start" wrap>
-                <image
-                  blob={qrBlobId}
-                  alt="Android Wireless Debugging QR Code"
-                />
+                <image blob={qrBlobId} alt="Android Wireless Debugging QR Code" />
                 {qrCredentials ? (
                   <col gap="sm" min={{ w: '32ch' }} max={{ w: '48ch' }}>
                     <kv
@@ -146,100 +289,59 @@ export function PairView(props: PairViewProps): JSX.Element {
           </col>
         </card>
       ) : (
-        <col gap="md">
-          {ipResult ? (
-            <card tone={ipResult.tone} head={ipResult.text} icon={ipResult.tone === 'success' ? 'check' : 'warn'} />
-          ) : null}
-
-          <row gap="md" wrap>
-            <card
-              head="使用配对码配对 (adb pair)"
-              icon="key"
-              meta="Android 11+ 无线调试"
-              grow={1}
-              min={{ w: '38ch' }}
+        <card
+          head="使用配对码配对 (adb pair)"
+          icon="key"
+          meta="Android 11+ 无线调试"
+        >
+          <col gap="sm">
+            <field
+              label="IP 地址和端口"
+              hint="手机「使用配对码配对设备」弹窗中显示的 IP:Port"
             >
-              <col gap="sm">
-                <field label="IP 地址和端口" hint="手机「使用配对码配对设备」弹窗中显示的 IP:Port">
-                  <input
-                    key="ip-pair-addr"
-                    icon="globe"
-                    mono
-                    clear
-                    placeholder="192.168.1.42:37123"
-                    text={pairAddrInput.text}
-                    cursor={pairAddrInput.cursor}
-                    onEdit={props.onEditPairAddr}
-                    onAction={{ clear: props.onClearPairAddr }}
-                  />
-                </field>
-                <field label="6 位 WLAN 配对码" hint="按回车或点击下方按钮立即执行 adb pair">
-                  <input
-                    key="ip-pair-code"
-                    icon="key"
-                    mono
-                    clear
-                    sendable
-                    placeholder="123456"
-                    text={pairCodeInput.text}
-                    cursor={pairCodeInput.cursor}
-                    onEdit={props.onEditPairCode}
-                    onSend={() => props.onSubmitIpPair()}
-                    onAction={{ clear: props.onClearPairCode }}
-                  />
-                </field>
-                <row justify="end">
-                  <button
-                    variant="primary"
-                    icon="plug"
-                    busy={ipBusy === 'pair'}
-                    disabled={ipBusy !== null}
-                    onClick={props.onSubmitIpPair}
-                  >
-                    开始配对
-                  </button>
-                </row>
-              </col>
-            </card>
-
-            <card
-              head="直接连接设备 (adb connect)"
-              icon="link"
-              meta="已配对设备或 tcpip:5555"
-              grow={1}
-              min={{ w: '38ch' }}
+              <input
+                key="ip-pair-addr"
+                icon="globe"
+                mono
+                clear
+                placeholder="192.168.1.42:37123"
+                text={pairAddrInput.text}
+                cursor={pairAddrInput.cursor}
+                onEdit={props.onEditPairAddr}
+                onAction={{ clear: props.onClearPairAddr }}
+              />
+            </field>
+            <field
+              label="6 位 WLAN 配对码"
+              hint="按回车或点击下方按钮立即执行 adb pair，成功后会自动尝试连接"
             >
-              <col gap="sm">
-                <field label="设备 IP:Port" hint="省略端口时默认使用 :5555">
-                  <input
-                    key="ip-connect-addr"
-                    icon="broadcast"
-                    mono
-                    clear
-                    sendable
-                    placeholder="192.168.1.42:5555"
-                    text={connectAddrInput.text}
-                    cursor={connectAddrInput.cursor}
-                    onEdit={props.onEditConnectAddr}
-                    onSend={() => props.onSubmitConnect()}
-                    onAction={{ clear: props.onClearConnectAddr }}
-                  />
-                </field>
-                <row justify="end">
-                  <button
-                    variant="default"
-                    icon="link"
-                    busy={ipBusy === 'connect'}
-                    disabled={ipBusy !== null}
-                    onClick={() => props.onSubmitConnect()}
-                  >
-                    连接设备
-                  </button>
-                </row>
-              </col>
-            </card>
-          </row>
-        </col>
+              <input
+                key="ip-pair-code"
+                icon="key"
+                mono
+                clear
+                sendable
+                placeholder="123456"
+                text={pairCodeInput.text}
+                cursor={pairCodeInput.cursor}
+                onEdit={props.onEditPairCode}
+                onSend={() => props.onSubmitIpPair()}
+                onAction={{ clear: props.onClearPairCode }}
+              />
+            </field>
+            <row justify="end">
+              <button
+                variant="primary"
+                icon="plug"
+                busy={ipBusy === 'pair'}
+                disabled={ipBusy !== null}
+                onClick={props.onSubmitIpPair}
+              >
+                开始配对
+              </button>
+            </row>
+          </col>
+        </card>
       )}
 
       <section head={`局域网发现的无线调试设备 (${discoveredServices.length})`}>
