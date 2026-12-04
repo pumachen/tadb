@@ -1,5 +1,7 @@
-import type { JSX } from '@stencil-hq/tern';
+import type { EditEvent, JSX } from '@stencil-hq/tern';
+import type { InstallApkOptions, LocalApkEntry } from '../adb/apk.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
+import type { TextFieldState } from './input-utils.ts';
 
 export interface DevicesViewProps {
   readonly devices: readonly AdbDevice[];
@@ -12,10 +14,20 @@ export interface DevicesViewProps {
   readonly appActionBusy: string | null;
   readonly deviceActionBusy: string | null;
   readonly confirmClearPkg: string | null;
+  readonly apkPathInput: TextFieldState;
+  readonly apkOptions: InstallApkOptions;
+  readonly apkInstalling: boolean;
+  readonly localApks: readonly LocalApkEntry[];
   readonly onSelectDevice: (serial: string) => void;
   readonly onOpenIpConnect: () => void;
   readonly onEnableWireless: (serial: string) => void;
   readonly onDisconnectDevice: (serial: string) => void;
+  readonly onEditApkPath: (ev: EditEvent) => void;
+  readonly onFocusApkPath: (nodeId: string) => void;
+  readonly onClearApkPath: () => void;
+  readonly onToggleApkOption: (key: keyof InstallApkOptions) => void;
+  readonly onInstallApk: (pathOverride?: string) => void;
+  readonly onScanLocalApks: () => void;
   readonly onRefreshPackages: () => void;
   readonly onSelectPackage: (pkg: string) => void;
   readonly onForceStop: (pkg: string) => void;
@@ -53,6 +65,11 @@ function stateTone(state: AdbDevice['state']): 'success' | 'warning' | 'error' |
   }
 }
 
+function formatApkSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function DevicesView(props: DevicesViewProps): JSX.Element {
   const {
     devices,
@@ -65,6 +82,10 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
     appActionBusy,
     deviceActionBusy,
     confirmClearPkg,
+    apkPathInput,
+    apkOptions,
+    apkInstalling,
+    localApks,
   } = props;
 
   if (devices.length === 0) {
@@ -172,134 +193,249 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
       </section>
 
       {activeDevice && activeDevice.state === 'device' ? (
-        <section
-          head={
-            <row justify="between" align="center" gap="sm">
-              <text>
-                <span s="strong">第三方应用</span>
-                <span s="muted">{` (${packages.length})`}</span>
-              </text>
+        <col gap="md">
+          <card
+            head="安装 APK (adb install)"
+            icon="download"
+            meta={`目标设备 ${activeDevice.serial}`}
+            end={
               <button
                 size="sm"
-                icon="restart"
-                busy={packagesLoading}
-                onClick={props.onRefreshPackages}
+                variant="quiet"
+                icon="search"
+                onClick={props.onScanLocalApks}
               >
-                刷新列表
+                扫描当前目录 APK
               </button>
-            </row>
-          }
-        >
-          <col gap="sm">
-            {packagesError ? (
-              <card tone="error" head="应用列表加载失败" icon="warn">
-                <text>{packagesError}</text>
-              </card>
-            ) : null}
-
-            {confirmClearPkg ? (
-              <card
-                tone="error"
-                head={`确认清除数据：${confirmClearPkg}`}
-                icon="shield-alert"
-                end={
-                  <row gap="xs">
-                    <button
-                      size="sm"
-                      variant="quiet"
-                      onClick={props.onCancelClear}
-                    >
-                      取消
-                    </button>
-                    <button
-                      size="sm"
-                      variant="danger"
-                      busy={appActionBusy === `clear:${confirmClearPkg}`}
-                      onClick={() => props.onConfirmClear(confirmClearPkg)}
-                    >
-                      确认清空 (pm clear)
-                    </button>
-                  </row>
-                }
-              >
-                <text>
-                  <span s="muted">此操作将删除该应用的所有本地数据与登录状态，且无法撤销。</span>
-                </text>
-              </card>
-            ) : null}
-
-            {selectedPackage ? (
-              <card
-                head={selectedPackage}
+            }
+          >
+            <col gap="sm">
+              <input
+                key="apk-path-input"
                 icon="package"
-                meta={`设备 ${activeDevice.serial}`}
-                end={
-                  <row gap="xs">
-                    <button
-                      size="sm"
-                      variant="primary"
-                      icon="restart"
-                      disabled={appActionBusy !== null}
-                      busy={appActionBusy === `restart:${selectedPackage}`}
-                      onClick={() => props.onRestartApp(selectedPackage)}
-                    >
-                      重启应用
-                    </button>
-                    <button
-                      size="sm"
-                      variant="default"
-                      icon="stop"
-                      disabled={appActionBusy !== null}
-                      busy={appActionBusy === `stop:${selectedPackage}`}
-                      onClick={() => props.onForceStop(selectedPackage)}
-                    >
-                      强停
-                    </button>
-                    <button
-                      size="sm"
-                      variant="danger"
-                      icon="trash"
-                      disabled={appActionBusy !== null}
-                      onClick={() => props.onRequestClear(selectedPackage)}
-                    >
-                      清数据
-                    </button>
-                  </row>
-                }
-              >
-                <text>
-                  <span s="muted">
-                    所有操作均显式携带 -s {activeDevice.serial} 执行。
-                  </span>
-                </text>
-              </card>
-            ) : null}
+                mono
+                clear
+                sendable
+                placeholder="输入或直接拖入 .apk 文件路径（支持 ~/... 与引号路径）…"
+                text={apkPathInput.text}
+                cursor={apkPathInput.cursor}
+                buttons={[
+                  {
+                    act: 'install',
+                    text: '安装 APK',
+                    icon: 'download',
+                    variant: 'primary',
+                    disabled: apkInstalling,
+                    busy: apkInstalling,
+                  },
+                ]}
+                onFocus={(ev) => props.onFocusApkPath(ev.id)}
+                onEdit={props.onEditApkPath}
+                onSend={() => props.onInstallApk()}
+                onAction={{
+                  clear: props.onClearApkPath,
+                  install: () => props.onInstallApk(),
+                }}
+              />
 
-            <table
-              selectable
-              selected={selectedPackage ?? undefined}
-              empty={packagesLoading ? '正在加载第三方应用…' : '未找到第三方应用 (pm list packages -3)'}
-              cols={[
-                { id: 'pkg', head: 'Package Name', mono: true, grow: 1, priority: 2 },
-                { id: 'type', head: 'Scope', priority: 1 },
-              ]}
-              rows={packages.map((pkg) => ({
-                id: pkg,
-                cells: {
-                  pkg,
-                  type: { badge: { text: '3rd-party', tone: 'info' } },
-                },
-              }))}
-              onSelect={(ev) => props.onSelectPackage(ev.item)}
-              onActivate={(ev) => props.onSelectPackage(ev.item)}
-            />
-          </col>
-        </section>
+              <row gap="xs" wrap align="center">
+                <button
+                  size="sm"
+                  variant={apkOptions.replace !== false ? 'default' : 'quiet'}
+                  on={apkOptions.replace !== false}
+                  onClick={() => props.onToggleApkOption('replace')}
+                >
+                  -r 覆盖安装
+                </button>
+                <button
+                  size="sm"
+                  variant={apkOptions.downgrade ? 'default' : 'quiet'}
+                  on={Boolean(apkOptions.downgrade)}
+                  onClick={() => props.onToggleApkOption('downgrade')}
+                >
+                  -d 允许降级
+                </button>
+                <button
+                  size="sm"
+                  variant={apkOptions.grantPermissions ? 'default' : 'quiet'}
+                  on={Boolean(apkOptions.grantPermissions)}
+                  onClick={() => props.onToggleApkOption('grantPermissions')}
+                >
+                  -g 自动授权
+                </button>
+                <button
+                  size="sm"
+                  variant={apkOptions.testOnly ? 'default' : 'quiet'}
+                  on={Boolean(apkOptions.testOnly)}
+                  onClick={() => props.onToggleApkOption('testOnly')}
+                >
+                  -t 测试包
+                </button>
+              </row>
+
+              {localApks.length > 0 ? (
+                <table
+                  cols={[
+                    { id: 'name', head: '本地 APK', mono: true, grow: 1, priority: 3 },
+                    { id: 'size', head: '大小', mono: true, align: 'end', priority: 2 },
+                    { id: 'act', head: '操作', priority: 1 },
+                  ]}
+                  rows={localApks.map((apk) => ({
+                    id: apk.path,
+                    title: apk.path,
+                    cells: {
+                      name: apk.name,
+                      size: formatApkSize(apk.sizeBytes),
+                      act: {
+                        button: {
+                          text: '安装',
+                          act: 'install-local',
+                          icon: 'download',
+                          variant: 'primary',
+                          disabled: apkInstalling,
+                        },
+                      },
+                    },
+                  }))}
+                  onAction={{
+                    'install-local': (ev) => {
+                      if (ev.item) props.onInstallApk(ev.item);
+                    },
+                  }}
+                />
+              ) : null}
+            </col>
+          </card>
+
+          <section
+            head={
+              <row justify="between" align="center" gap="sm">
+                <text>
+                  <span s="strong">第三方应用</span>
+                  <span s="muted">{` (${packages.length})`}</span>
+                </text>
+                <button
+                  size="sm"
+                  icon="restart"
+                  busy={packagesLoading}
+                  onClick={props.onRefreshPackages}
+                >
+                  刷新列表
+                </button>
+              </row>
+            }
+          >
+            <col gap="sm">
+              {packagesError ? (
+                <card tone="error" head="应用列表加载失败" icon="warn">
+                  <text>{packagesError}</text>
+                </card>
+              ) : null}
+
+              {confirmClearPkg ? (
+                <card
+                  tone="error"
+                  head={`确认清除数据：${confirmClearPkg}`}
+                  icon="shield-alert"
+                  end={
+                    <row gap="xs">
+                      <button
+                        size="sm"
+                        variant="quiet"
+                        onClick={props.onCancelClear}
+                      >
+                        取消
+                      </button>
+                      <button
+                        size="sm"
+                        variant="danger"
+                        busy={appActionBusy === `clear:${confirmClearPkg}`}
+                        onClick={() => props.onConfirmClear(confirmClearPkg)}
+                      >
+                        确认清空 (pm clear)
+                      </button>
+                    </row>
+                  }
+                >
+                  <text>
+                    <span s="muted">此操作将删除该应用的所有本地数据与登录状态，且无法撤销。</span>
+                  </text>
+                </card>
+              ) : null}
+
+              {selectedPackage ? (
+                <card
+                  head={selectedPackage}
+                  icon="package"
+                  meta={`设备 ${activeDevice.serial}`}
+                  end={
+                    <row gap="xs">
+                      <button
+                        size="sm"
+                        variant="primary"
+                        icon="restart"
+                        disabled={appActionBusy !== null}
+                        busy={appActionBusy === `restart:${selectedPackage}`}
+                        onClick={() => props.onRestartApp(selectedPackage)}
+                      >
+                        重启应用
+                      </button>
+                      <button
+                        size="sm"
+                        variant="default"
+                        icon="stop"
+                        disabled={appActionBusy !== null}
+                        busy={appActionBusy === `stop:${selectedPackage}`}
+                        onClick={() => props.onForceStop(selectedPackage)}
+                      >
+                        强停
+                      </button>
+                      <button
+                        size="sm"
+                        variant="danger"
+                        icon="trash"
+                        disabled={appActionBusy !== null}
+                        onClick={() => props.onRequestClear(selectedPackage)}
+                      >
+                        清数据
+                      </button>
+                    </row>
+                  }
+                >
+                  <text>
+                    <span s="muted">
+                      所有操作均显式携带 -s {activeDevice.serial} 执行。
+                    </span>
+                  </text>
+                </card>
+              ) : null}
+
+              <table
+                selectable
+                selected={selectedPackage ?? undefined}
+                empty={packagesLoading ? '正在加载第三方应用…' : '未找到第三方应用 (pm list packages -3)'}
+                cols={[
+                  { id: 'pkg', head: 'Package Name', mono: true, grow: 1, priority: 2 },
+                  { id: 'type', head: 'Scope', priority: 1 },
+                ]}
+                rows={packages.map((pkg) => ({
+                  id: pkg,
+                  cells: {
+                    pkg,
+                    type: { badge: { text: '3rd-party', tone: 'info' } },
+                  },
+                }))}
+                onSelect={(ev) => props.onSelectPackage(ev.item)}
+                onActivate={(ev) => props.onSelectPackage(ev.item)}
+              />
+            </col>
+          </section>
+        </col>
       ) : activeDevice ? (
         <empty
           icon="warn"
           title={`设备状态为 ${activeDevice.state}`}
-          text="请在设备上确认 USB 调试授权或检查连接状态后再执行应用操作。"
+          text="请在设备上确认 USB 调试授权或检查连接状态后再执行安装与应用操作。"
         />
       ) : null}
     </col>

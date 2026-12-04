@@ -1,4 +1,6 @@
+import fs from 'node:fs/promises';
 import { resolveAdbBinary } from '../env.ts';
+import { buildInstallApkArgs, type InstallApkOptions } from './apk.ts';
 import { parseDeviceWlanIp } from './endpoints.ts';
 import { parseMdnsServices, type MdnsService } from './pairing.ts';
 import {
@@ -245,6 +247,24 @@ export class AdbClient {
       timeoutMs: 5_000,
     });
     return parseDeviceWlanIp(routeRes.stdout);
+  }
+
+  async installApk(
+    serial: string,
+    apkPath: string,
+    options: InstallApkOptions = {},
+  ): Promise<AdbCommandResult> {
+    try {
+      const stat = await fs.stat(apkPath);
+      if (!stat.isFile()) {
+        return { stdout: '', stderr: `路径不是有效文件：${apkPath}`, exitCode: 1 };
+      }
+    } catch {
+      return { stdout: '', stderr: `找不到 APK 文件：${apkPath}`, exitCode: 1 };
+    }
+
+    const args = buildInstallApkArgs(apkPath, options);
+    return this.exec(serial, args, { timeoutMs: 120_000 });
   }
 
   async #runText(args: readonly string[], timeoutMs: number): Promise<AdbCommandResult> {

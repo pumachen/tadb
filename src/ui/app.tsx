@@ -1,5 +1,11 @@
 import path from 'node:path';
 import type { EditEvent, Renderable, Session, Surface } from '@stencil-hq/tern';
+import {
+  normalizeApkPath,
+  scanLocalApks,
+  type InstallApkOptions,
+  type LocalApkEntry,
+} from '../adb/apk.ts';
 import { AdbClient } from '../adb/client.ts';
 import {
   combineHostAndPort,
@@ -37,6 +43,7 @@ import { ShellView, type ShellCommandRecord } from './shell.tsx';
 export type ActiveTab = 'devices' | 'pair' | 'screen' | 'logcat' | 'monitor' | 'shell';
 
 type FocusedInputKey =
+  | 'apk-path-input'
   | 'ip-connect-host'
   | 'ip-connect-port'
   | 'ip-pair-addr'
@@ -80,6 +87,12 @@ export class TadbApp {
   #appActionBusy: string | null = null;
   #deviceActionBusy: string | null = null;
   #confirmClearPkg: string | null = null;
+
+  // APK install state
+  #apkPathInput: TextFieldState = { text: '', cursor: 0 };
+  #apkOptions: InstallApkOptions = { replace: true };
+  #apkInstalling = false;
+  #localApks: LocalApkEntry[] = [];
 
   #screenBytes: Uint8Array | null = null;
   #screenBlobId: string | null = null;
@@ -158,6 +171,7 @@ export class TadbApp {
     process.on('SIGTERM', this.#onSignal);
     this.#tracker.start();
     void this.#loadRecentEndpoints();
+    void this.#scanLocalApks();
     this.render();
   }
 
@@ -246,6 +260,8 @@ export class TadbApp {
 
   #getFocusedFieldState(): TextFieldState | null {
     switch (this.#focusedInputKey) {
+      case 'apk-path-input':
+        return this.#apkPathInput;
       case 'ip-connect-host':
         return this.#connectIpInput;
       case 'ip-connect-port':
@@ -267,6 +283,9 @@ export class TadbApp {
 
   #setFocusedFieldState(state: TextFieldState): void {
     switch (this.#focusedInputKey) {
+      case 'apk-path-input':
+        this.#apkPathInput = state;
+        break;
       case 'ip-connect-host':
         this.#connectIpInput = state;
         break;
@@ -298,6 +317,9 @@ export class TadbApp {
 
   #submitFocusedInput(): void {
     switch (this.#focusedInputKey) {
+      case 'apk-path-input':
+        void this.#installApk();
+        break;
       case 'ip-connect-host':
       case 'ip-connect-port':
         void this.#submitIpConnect();
@@ -948,6 +970,79 @@ export class TadbApp {
     }
   }
 
+  async #scanLocalApks(): Promise<void> {
+    try {
+      const apks = await scanLocalApks(process.cwd());
+      if (!this.#disposed) {
+        this.#localApks = apks;
+        this.render();
+      }
+    } catch {
+      // Ignore scan errors
+    }
+  }
+
+  async #installApk(pathOverride?: string): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device') {
+      this.#banner = { text: '请先选择一个在线设备再安装 APK', tone: 'warning' };
+      this.render();
+      return;
+    }
+
+    let resolvedPath: string;
+    try {
+      resolvedPath = normalizeApkPath(pathOverride ?? this.#apkPathInput.text);
+    } catch (err) {
+      this.#banner = {
+        text: err instanceof Error ? err.message : String(err),
+        tone: 'error',
+      };
+      this.render();
+      return;
+    }
+
+    const targetSerial = dev.serial;
+    this.#apkInstalling = true;
+    this.#banner = {
+      text: `正在安装 ${path.basename(resolvedPath)} 到 ${targetSerial}…`,
+      tone: 'info',
+    };
+    this.render();
+
+    try {
+      const res = await this.#client.installApk(targetSerial, resolvedPath, this.#apkOptions);
+      if (this.#disposed) return;
+      const out = `${res.stdout}\n${res.stderr}`.trim();
+      if (res.exitCode === 0 && !/failure/i.test(out)) {
+        this.#banner = {
+          text: `APK 安装成功：${path.basename(resolvedPath)} (${targetSerial})`,
+          tone: 'success',
+        };
+        if (!pathOverride) {
+          this.#apkPathInput = { text: '', cursor: 0 };
+        }
+        void this.#refreshPackages();
+      } else {
+        this.#banner = {
+          text: `APK 安装失败：${out || `exit ${res.exitCode}`}`,
+          tone: 'error',
+        };
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#banner = {
+        text: `APK 安装异常：${err instanceof Error ? err.message : String(err)}`,
+        tone: 'error',
+      };
+    } finally {
+      if (!this.#disposed) {
+        this.#apkInstalling = false;
+        this.render();
+      }
+    }
+  }
+
   async #runAppAction(
     kind: 'stop' | 'clear' | 'restart',
     pkg: string,
@@ -1275,10 +1370,30 @@ export class TadbApp {
               appActionBusy={this.#appActionBusy}
               deviceActionBusy={this.#deviceActionBusy}
               confirmClearPkg={this.#confirmClearPkg}
+              apkPathInput={this.#apkPathInput}
+              apkOptions={this.#apkOptions}
+              apkInstalling={this.#apkInstalling}
+              localApks={this.#localApks}
               onSelectDevice={(serial) => this.#selectDevice(serial)}
               onOpenIpConnect={() => this.#openWirelessTab('connect')}
               onEnableWireless={(serial) => void this.#enableWirelessFromUsb(serial)}
               onDisconnectDevice={(serial) => void this.#submitIpDisconnect(serial)}
+              onEditApkPath={(ev) => {
+                this.#apkPathInput = applyEditEvent(this.#apkPathInput, ev);
+                this.render();
+              }}
+              onFocusApkPath={(id) => this.#focusInput(id, 'apk-path-input')}
+              onClearApkPath={() => {
+                this.#apkPathInput = { text: '', cursor: 0 };
+                this.render();
+              }}
+              onToggleApkOption={(key) => {
+                const cur = key === 'replace' ? (this.#apkOptions.replace ?? true) : Boolean(this.#apkOptions[key]);
+                this.#apkOptions = { ...this.#apkOptions, [key]: !cur };
+                this.render();
+              }}
+              onInstallApk={(p) => void this.#installApk(p)}
+              onScanLocalApks={() => void this.#scanLocalApks()}
               onRefreshPackages={() => void this.#refreshPackages()}
               onSelectPackage={(pkg) => {
                 this.#selectedPackage = pkg;
