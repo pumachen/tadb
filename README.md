@@ -72,7 +72,8 @@ tern plugin link ./tern-plugin
 ### 1. 启动与回退规则
 
 - **在 Tern 中直接运行 `tadb`**（无参数）：启动原生图形控制台。
-- **任意终端带参数运行**（例如 `tadb devices`、`tadb -s <serial> shell`）：直接透传系统 `adb`。
+- **更新到最新 Release**：运行 `tadb update` 自动检测并下载安装对应平台的 GitHub Release（支持 `--check`、`--version <tag>`、`--force`、`--dir <path>`、`--no-plugin`）。
+- **任意终端带其他参数运行**（例如 `tadb devices`、`tadb -s <serial> shell`）：直接透传系统 `adb`。
 - **在非 Tern 终端或 `tmux` / `zellij` / `screen` 中运行**：自动回退为系统 `adb`。
 - **手动禁用原生界面**：设置环境变量 `TERN_TSP=0`。
 
@@ -80,7 +81,7 @@ tern plugin link ./tern-plugin
 
 | 页签 | 核心功能 |
 | --- | --- |
-| **设备与应用** | 直连 `127.0.0.1:5037` (`host:track-devices`) 实时监听设备热插拔（无轮询）；点击卡片切换目标设备；USB 设备一键「转无线 (:5555)」、Wi-Fi 设备一键「断开无线」；安装 APK（支持直接拖入路径、`-r/-d/-g/-t` 参数开关与当前目录 `.apk` 自动扫描）；管理第三方应用（重启 / 强停 / 带确认条的清数据）。 |
+| **设备与应用** | 直连 `127.0.0.1:5037` (`host:track-devices`) 实时监听设备热插拔（无轮询）；点击卡片切换目标设备；USB 设备一键「转无线 (:5555)」、Wi-Fi 设备一键「断开无线」；安装 APK（支持直接拖入路径、`-r/-d/-g/-t` 参数开关与当前目录 `.apk` 自动扫描）；管理第三方应用（自动检测 `Debuggable` 状态、一键**开启 Debuggable** 并支持 Split APK 重签重装或仅导出 APK、重启 / 强停 / 带确认条的清数据）。 |
 | **无线连接与配对** | 支持三种模式：**IP 与端口连接**（独立 IP + 端口输入、自动识别粘贴的 `IP:Port`、连接/断开、最近连接记录一键重连）、**二维码配对**（Android 11+ 内存 PNG 二维码 + `adb mdns services` 自动配对并连接）、**配对码配对**（`adb pair <IP:Port> <6位配对码>`）；底部展示局域网 mDNS 发现的无线调试设备。 |
 | **截屏预览** | 通过 `adb -s <serial> exec-out screencap -p` 内存流直接渲染截屏（零落盘）；支持随时刷新与按需「保存到本地」导出 PNG。 |
 | **Logcat** | 结构化解析 `logcat -v epoch`，自动合并并折叠多行异常堆栈；1000 条固定容量 Ring Buffer + 75ms 批量节流；支持级别筛选、包名/PID 过滤、关键词搜索、暂停/恢复滚动与清空；切换设备或离开页签自动销毁子进程。 |

@@ -7,6 +7,8 @@ import {
   parseBatteryInfo,
   parseDevicesLong,
   parseMemInfo,
+  parsePackageDebuggable,
+  parsePackagePaths,
   parseThirdPartyPackages,
   type AdbDevice,
   type BatteryInfo,
@@ -249,6 +251,38 @@ export class AdbClient {
     return parseDeviceWlanIp(routeRes.stdout);
   }
 
+  async getPackagePaths(serial: string, packageName: string): Promise<string[]> {
+    const res = await this.exec(serial, ['shell', 'pm', 'path', packageName], {
+      timeoutMs: 15_000,
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(res.stderr.trim() || `pm path ${packageName} failed (exit ${res.exitCode})`);
+    }
+    return parsePackagePaths(res.stdout);
+  }
+
+  async isPackageDebuggable(serial: string, packageName: string): Promise<boolean | null> {
+    const res = await this.exec(serial, ['shell', 'dumpsys', 'package', packageName], {
+      timeoutMs: 15_000,
+    });
+    if (res.exitCode !== 0) {
+      return null;
+    }
+    return parsePackageDebuggable(res.stdout);
+  }
+
+  async pullFile(
+    serial: string,
+    remotePath: string,
+    localPath: string,
+  ): Promise<AdbCommandResult> {
+    return this.exec(serial, ['pull', remotePath, localPath], { timeoutMs: 120_000 });
+  }
+
+  async uninstallPackage(serial: string, packageName: string): Promise<AdbCommandResult> {
+    return this.exec(serial, ['uninstall', packageName], { timeoutMs: 30_000 });
+  }
+
   async installApk(
     serial: string,
     apkPath: string,
@@ -265,6 +299,26 @@ export class AdbClient {
 
     const args = buildInstallApkArgs(apkPath, options);
     return this.exec(serial, args, { timeoutMs: 120_000 });
+  }
+
+  async installMultipleApks(
+    serial: string,
+    apkPaths: readonly string[],
+    options: InstallApkOptions = {},
+  ): Promise<AdbCommandResult> {
+    if (apkPaths.length === 0) {
+      return { stdout: '', stderr: '未提供待安装的 APK 文件列表', exitCode: 1 };
+    }
+    if (apkPaths.length === 1) {
+      return this.installApk(serial, apkPaths[0]!, options);
+    }
+    const args: string[] = ['install-multiple'];
+    if (options.replace ?? true) args.push('-r');
+    if (options.downgrade) args.push('-d');
+    if (options.grantPermissions) args.push('-g');
+    if (options.testOnly) args.push('-t');
+    args.push(...apkPaths);
+    return this.exec(serial, args, { timeoutMs: 180_000 });
   }
 
   async #runText(args: readonly string[], timeoutMs: number): Promise<AdbCommandResult> {

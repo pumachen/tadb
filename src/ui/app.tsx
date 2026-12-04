@@ -7,6 +7,7 @@ import {
   type LocalApkEntry,
 } from '../adb/apk.ts';
 import { AdbClient } from '../adb/client.ts';
+import { enablePackageDebuggable, type DebuggableMode } from '../adb/debuggable.ts';
 import {
   combineHostAndPort,
   RecentEndpointsStore,
@@ -82,11 +83,14 @@ export class TadbApp {
   #batteries: Record<string, BatteryInfo | undefined> = {};
   #packages: string[] = [];
   #selectedPackage: string | null = null;
+  #selectedPkgDebuggable: boolean | null | 'loading' = null;
   #packagesLoading = false;
   #packagesError: string | null = null;
   #appActionBusy: string | null = null;
   #deviceActionBusy: string | null = null;
   #confirmClearPkg: string | null = null;
+  #confirmDebuggablePkg: string | null = null;
+  #debuggableProgress: string | null = null;
 
   // APK install state
   #apkPathInput: TextFieldState = { text: '', cursor: 0 };
@@ -417,8 +421,11 @@ export class TadbApp {
 
   #onDeviceSwitched(): void {
     this.#confirmClearPkg = null;
+    this.#confirmDebuggablePkg = null;
+    this.#debuggableProgress = null;
     this.#packages = [];
     this.#selectedPackage = null;
+    this.#selectedPkgDebuggable = null;
     this.#packagesError = null;
     this.#resetScreenState();
     this.#stopLogcat();
@@ -959,6 +966,7 @@ export class TadbApp {
       if (this.#monitor && this.#selectedPackage) {
         this.#monitor.setPackageName(this.#selectedPackage);
       }
+      void this.#refreshPackageDebuggable(this.#selectedPackage);
     } catch (err) {
       if (this.#disposed || this.#selectedSerial !== targetSerial) return;
       this.#packagesError = err instanceof Error ? err.message : String(err);
@@ -1081,6 +1089,97 @@ export class TadbApp {
     } finally {
       if (!this.#disposed) {
         this.#appActionBusy = null;
+        this.render();
+      }
+    }
+  }
+
+  async #refreshPackageDebuggable(pkg: string | null): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device' || !pkg) {
+      this.#selectedPkgDebuggable = null;
+      this.render();
+      return;
+    }
+    const targetSerial = dev.serial;
+    this.#selectedPkgDebuggable = 'loading';
+    this.render();
+
+    try {
+      const result = await this.#client.isPackageDebuggable(targetSerial, pkg);
+      if (this.#disposed || this.#selectedSerial !== targetSerial || this.#selectedPackage !== pkg) {
+        return;
+      }
+      this.#selectedPkgDebuggable = result;
+    } catch {
+      if (this.#disposed || this.#selectedSerial !== targetSerial || this.#selectedPackage !== pkg) {
+        return;
+      }
+      this.#selectedPkgDebuggable = null;
+    }
+    this.render();
+  }
+
+  async #runEnableDebuggable(pkg: string, mode: DebuggableMode): Promise<void> {
+    const dev = this.#getActiveDevice();
+    if (!dev || dev.state !== 'device') return;
+    const targetSerial = dev.serial;
+    this.#confirmDebuggablePkg = null;
+    this.#appActionBusy = `debuggable-${mode}:${pkg}`;
+    this.#debuggableProgress = `正在准备处理 ${pkg}…`;
+    this.render();
+
+    try {
+      const res = await enablePackageDebuggable({
+        client: this.#client,
+        serial: targetSerial,
+        packageName: pkg,
+        mode,
+        onProgress: (step) => {
+          if (this.#disposed) return;
+          this.#debuggableProgress = step;
+          this.render();
+        },
+      });
+      if (this.#disposed) return;
+
+      if (mode === 'export') {
+        const target = res.exportedPaths?.[0]
+          ? res.splitCount > 1
+            ? path.dirname(res.exportedPaths[0]!)
+            : res.exportedPaths[0]!
+          : process.cwd();
+        this.#banner = {
+          text: `已导出 Debuggable APK（共 ${res.splitCount} 个包）：${target}`,
+          tone: 'success',
+        };
+      } else {
+        const splitNote = res.splitCount > 1 ? `（含 ${res.splitCount} 个 Split APK）` : '';
+        const uninstNote = res.uninstalledFirst ? '，已卸载旧签名版本并重装' : '，已覆盖安装';
+        const verifyNote =
+          res.verifiedDebuggable === true
+            ? '，已验证 DEBUGGABLE 生效'
+            : res.verifiedDebuggable === false
+              ? '，但 dumpsys 未检测到 DEBUGGABLE'
+              : '';
+        this.#banner = {
+          text: `${pkg} 开启 Debuggable 完成${splitNote}${uninstNote}${verifyNote}`,
+          tone: res.verifiedDebuggable === false ? 'warning' : 'success',
+        };
+        if (this.#selectedSerial === targetSerial && this.#selectedPackage === pkg) {
+          this.#selectedPkgDebuggable = res.verifiedDebuggable ?? null;
+        }
+      }
+    } catch (err) {
+      if (this.#disposed) return;
+      this.#banner = {
+        text: `开启 Debuggable 失败：${err instanceof Error ? err.message : String(err)}`,
+        tone: 'error',
+      };
+    } finally {
+      if (!this.#disposed) {
+        this.#appActionBusy = null;
+        this.#debuggableProgress = null;
         this.render();
       }
     }
@@ -1365,11 +1464,14 @@ export class TadbApp {
               batteries={this.#batteries}
               packages={this.#packages}
               selectedPackage={this.#selectedPackage}
+              selectedPkgDebuggable={this.#selectedPkgDebuggable}
               packagesLoading={this.#packagesLoading}
               packagesError={this.#packagesError}
               appActionBusy={this.#appActionBusy}
               deviceActionBusy={this.#deviceActionBusy}
               confirmClearPkg={this.#confirmClearPkg}
+              confirmDebuggablePkg={this.#confirmDebuggablePkg}
+              debuggableProgress={this.#debuggableProgress}
               apkPathInput={this.#apkPathInput}
               apkOptions={this.#apkOptions}
               apkInstalling={this.#apkInstalling}
@@ -1398,10 +1500,13 @@ export class TadbApp {
               onSelectPackage={(pkg) => {
                 this.#selectedPackage = pkg;
                 this.#confirmClearPkg = null;
+                this.#confirmDebuggablePkg = null;
+                void this.#refreshPackageDebuggable(pkg);
                 this.render();
               }}
               onForceStop={(pkg) => void this.#runAppAction('stop', pkg)}
               onRequestClear={(pkg) => {
+                this.#confirmDebuggablePkg = null;
                 this.#confirmClearPkg = pkg;
                 this.render();
               }}
@@ -1411,6 +1516,16 @@ export class TadbApp {
                 this.render();
               }}
               onRestartApp={(pkg) => void this.#runAppAction('restart', pkg)}
+              onRequestDebuggable={(pkg) => {
+                this.#confirmClearPkg = null;
+                this.#confirmDebuggablePkg = pkg;
+                this.render();
+              }}
+              onConfirmDebuggable={(pkg, mode) => void this.#runEnableDebuggable(pkg, mode)}
+              onCancelDebuggable={() => {
+                this.#confirmDebuggablePkg = null;
+                this.render();
+              }}
             />
           ) : this.#activeTab === 'pair' ? (
             <PairView

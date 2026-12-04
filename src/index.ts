@@ -2,9 +2,14 @@
 import { connect, PROGRAM_FEATURES } from '@stencil-hq/tern';
 import { getFallbackReason, passthroughAdb } from './env.ts';
 import { TadbApp } from './ui/app.tsx';
+import { runUpdateCommand } from './update.ts';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === 'update') {
+    process.exit(await runUpdateCommand(args.slice(1)));
+  }
+
   const fallbackReason = getFallbackReason({
     args,
     env: process.env,

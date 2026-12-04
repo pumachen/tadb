@@ -239,6 +239,40 @@ export function parseThirdPartyPackages(output: string): string[] {
   return packages;
 }
 
+/**
+ * Parse `adb shell pm path <package>` output into remote APK file paths.
+ */
+export function parsePackagePaths(output: string): string[] {
+  const paths: string[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('package:')) continue;
+    const apkPath = line.slice('package:'.length).trim();
+    if (apkPath) paths.push(apkPath);
+  }
+  return paths;
+}
+
+/**
+ * Parse `adb shell dumpsys package <package>` output to check whether the package
+ * has the `DEBUGGABLE` application flag enabled.
+ * Returns `true` if `DEBUGGABLE` is present, `false` if flags were found without it,
+ * or `null` if the package flags could not be determined.
+ */
+export function parsePackageDebuggable(output: string): boolean | null {
+  let sawFlags = false;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = /\b(?:pkgFlags|flags)=\[([^\]]*)\]/.exec(rawLine);
+    if (!match) continue;
+    sawFlags = true;
+    const tokens = match[1]!.trim().split(/\s+/);
+    if (tokens.includes('DEBUGGABLE')) {
+      return true;
+    }
+  }
+  return sawFlags ? false : null;
+}
+
 export interface BatteryInfo {
   readonly level?: number;
   readonly scale?: number;

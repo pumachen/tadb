@@ -1,5 +1,6 @@
 import type { EditEvent, JSX } from '@stencil-hq/tern';
 import type { InstallApkOptions, LocalApkEntry } from '../adb/apk.ts';
+import type { DebuggableMode } from '../adb/debuggable.ts';
 import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
 import type { TextFieldState } from './input-utils.ts';
 
@@ -9,11 +10,14 @@ export interface DevicesViewProps {
   readonly batteries: Readonly<Record<string, BatteryInfo | undefined>>;
   readonly packages: readonly string[];
   readonly selectedPackage: string | null;
+  readonly selectedPkgDebuggable: boolean | null | 'loading';
   readonly packagesLoading: boolean;
   readonly packagesError: string | null;
   readonly appActionBusy: string | null;
   readonly deviceActionBusy: string | null;
   readonly confirmClearPkg: string | null;
+  readonly confirmDebuggablePkg: string | null;
+  readonly debuggableProgress: string | null;
   readonly apkPathInput: TextFieldState;
   readonly apkOptions: InstallApkOptions;
   readonly apkInstalling: boolean;
@@ -35,6 +39,9 @@ export interface DevicesViewProps {
   readonly onConfirmClear: (pkg: string) => void;
   readonly onCancelClear: () => void;
   readonly onRestartApp: (pkg: string) => void;
+  readonly onRequestDebuggable: (pkg: string) => void;
+  readonly onConfirmDebuggable: (pkg: string, mode: DebuggableMode) => void;
+  readonly onCancelDebuggable: () => void;
 }
 
 function connectionLabel(conn: AdbDevice['connection']): string {
@@ -77,11 +84,14 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
     batteries,
     packages,
     selectedPackage,
+    selectedPkgDebuggable,
     packagesLoading,
     packagesError,
     appActionBusy,
     deviceActionBusy,
     confirmClearPkg,
+    confirmDebuggablePkg,
+    debuggableProgress,
     apkPathInput,
     apkOptions,
     apkInstalling,
@@ -363,13 +373,79 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
                 </card>
               ) : null}
 
+              {confirmDebuggablePkg ? (
+                <card
+                  tone="warning"
+                  head={`开启 Debuggable：${confirmDebuggablePkg}`}
+                  icon="bug"
+                  end={
+                    <row gap="xs">
+                      <button
+                        size="sm"
+                        variant="quiet"
+                        disabled={appActionBusy !== null}
+                        onClick={props.onCancelDebuggable}
+                      >
+                        取消
+                      </button>
+                      <button
+                        size="sm"
+                        variant="default"
+                        icon="export"
+                        disabled={appActionBusy !== null}
+                        busy={appActionBusy === `debuggable-export:${confirmDebuggablePkg}`}
+                        onClick={() => props.onConfirmDebuggable(confirmDebuggablePkg, 'export')}
+                      >
+                        仅导出 APK
+                      </button>
+                      <button
+                        size="sm"
+                        variant="primary"
+                        icon="bug"
+                        disabled={appActionBusy !== null}
+                        busy={appActionBusy === `debuggable-reinstall:${confirmDebuggablePkg}`}
+                        onClick={() => props.onConfirmDebuggable(confirmDebuggablePkg, 'reinstall')}
+                      >
+                        开启并重装
+                      </button>
+                    </row>
+                  }
+                >
+                  <text>
+                    <span s="muted">
+                      将拉取设备上的 APK（支持 Split APK），修改 AndroidManifest.xml 开启 android:debuggable=&quot;true&quot; 并使用本地调试证书（v2）重签。因签名变更，重装时若与原签名不一致会自动卸载原应用（会清除应用数据）；也可选择「仅导出 APK」保留原应用。
+                    </span>
+                  </text>
+                </card>
+              ) : null}
+
               {selectedPackage ? (
                 <card
                   head={selectedPackage}
                   icon="package"
                   meta={`设备 ${activeDevice.serial}`}
                   end={
-                    <row gap="xs">
+                    <row gap="xs" align="center">
+                      {selectedPkgDebuggable === 'loading' ? (
+                        <badge tone="muted">检测中…</badge>
+                      ) : selectedPkgDebuggable === true ? (
+                        <badge tone="success">Debuggable</badge>
+                      ) : selectedPkgDebuggable === false ? (
+                        <badge tone="muted">Non-Debuggable</badge>
+                      ) : null}
+                      <button
+                        size="sm"
+                        variant="default"
+                        icon="bug"
+                        disabled={appActionBusy !== null}
+                        busy={
+                          appActionBusy === `debuggable-reinstall:${selectedPackage}` ||
+                          appActionBusy === `debuggable-export:${selectedPackage}`
+                        }
+                        onClick={() => props.onRequestDebuggable(selectedPackage)}
+                      >
+                        {selectedPkgDebuggable === true ? '重签 Debuggable' : '开启 Debuggable'}
+                      </button>
                       <button
                         size="sm"
                         variant="primary"
@@ -402,11 +478,17 @@ export function DevicesView(props: DevicesViewProps): JSX.Element {
                     </row>
                   }
                 >
-                  <text>
-                    <span s="muted">
-                      所有操作均显式携带 -s {activeDevice.serial} 执行。
-                    </span>
-                  </text>
+                  {debuggableProgress ? (
+                    <row gap="xs" align="center">
+                      <spinner style="braille" label={debuggableProgress} />
+                    </row>
+                  ) : (
+                    <text>
+                      <span s="muted">
+                        所有操作均显式携带 -s {activeDevice.serial} 执行。
+                      </span>
+                    </text>
+                  )}
                 </card>
               ) : null}
 
