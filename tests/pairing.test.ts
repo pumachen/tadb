@@ -5,13 +5,15 @@ import {
   generateQrPng,
   normalizeHostPort,
   normalizePairingCode,
+  parseDnsSdBrowseLine,
+  parseDnsSdLookupLine,
   parseMdnsServices,
 } from '../src/adb/pairing.ts';
 
 describe('wireless QR & IP pairing', () => {
   test('buildQrPairingPayload produces Android 11+ WIFI:T:ADB format with escaping', () => {
-    expect(buildQrPairingPayload('tadb-1234abcd', 'SecretPass99')).toBe(
-      'WIFI:T:ADB;S:tadb-1234abcd;P:SecretPass99;;',
+    expect(buildQrPairingPayload('studio-1234abcd', 'SecretPass99')).toBe(
+      'WIFI:T:ADB;S:studio-1234abcd;P:SecretPass99;;',
     );
     expect(buildQrPairingPayload('svc;1', 'p:a\\s')).toBe(
       'WIFI:T:ADB;S:svc\\;1;P:p\\:a\\\\s;;',
@@ -19,14 +21,35 @@ describe('wireless QR & IP pairing', () => {
     expect(() => buildQrPairingPayload('', 'pass')).toThrow();
   });
 
-  test('createQrPairingSession generates unique random credentials', () => {
+  test('createQrPairingSession generates unique studio- prefixed credentials', () => {
     const a = createQrPairingSession();
     const b = createQrPairingSession();
-    expect(a.serviceName).toMatch(/^tadb-[0-9a-f]{8}$/);
+    expect(a.serviceName).toMatch(/^studio-[0-9a-f]{10}$/);
     expect(a.password).toHaveLength(12);
     expect(a.payload).toBe(`WIFI:T:ADB;S:${a.serviceName};P:${a.password};;`);
     expect(a.serviceName).not.toBe(b.serviceName);
     expect(a.password).not.toBe(b.password);
+  });
+
+  test('parseDnsSdBrowseLine and parseDnsSdLookupLine parse macOS Bonjour output', () => {
+    expect(
+      parseDnsSdBrowseLine(
+        '22:30:01.123  Add        2  14 local.               _adb-tls-pairing._tcp.  studio-a1b2c3d4e5',
+      ),
+    ).toEqual({
+      action: 'Add',
+      instanceName: 'studio-a1b2c3d4e5',
+    });
+    expect(parseDnsSdBrowseLine('Browsing for _adb-tls-pairing._tcp.local.')).toBeNull();
+
+    expect(
+      parseDnsSdLookupLine(
+        '22:30:01.456  studio-a1b2c3d4e5._adb-tls-pairing._tcp.local. can be reached at Pixel-8.local.:37123 (interface 14)',
+      ),
+    ).toEqual({
+      hostname: 'Pixel-8.local',
+      port: 37123,
+    });
   });
 
   test('generateQrPng produces a valid PNG image buffer in memory', async () => {

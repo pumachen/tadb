@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import dns from 'node:dns/promises';
 import QRCode from 'qrcode';
 import type { AdbClient } from './client.ts';
 
@@ -58,10 +59,11 @@ export function buildQrPairingPayload(serviceName: string, password: string): st
 
 /**
  * Generate cryptographically random credentials for one Android Wireless Debugging QR session.
+ * Note: Android's Settings QR scanner (`AdbQrCode.java`) requires `S:` to start with `studio-`.
  */
 export function createQrPairingSession(): QrPairingCredentials {
-  const suffix = randomBytes(4).toString('hex');
-  const serviceName = `tadb-${suffix}`;
+  const suffix = randomBytes(5).toString('hex');
+  const serviceName = `studio-${suffix}`;
 
   const pwBytes = randomBytes(12);
   let password = '';
@@ -83,10 +85,10 @@ export async function generateQrPng(payload: string): Promise<Uint8Array> {
   const buf = await QRCode.toBuffer(payload, {
     type: 'png',
     scale: 7,
-    margin: 2,
+    margin: 4,
     errorCorrectionLevel: 'M',
     color: {
-      dark: '#111111',
+      dark: '#000000',
       light: '#FFFFFF',
     },
   });
@@ -126,6 +128,38 @@ export function parseMdnsServices(output: string): MdnsService[] {
   }
 
   return services;
+}
+
+/**
+ * Parse a macOS `dns-sd -B _adb-tls-pairing._tcp local.` output line.
+ * Example: `22:30:01.123  Add  2  14 local.  _adb-tls-pairing._tcp.  studio-a1b2c3d4e5`
+ */
+export function parseDnsSdBrowseLine(line: string): {
+  readonly action: 'Add' | 'Rmv';
+  readonly instanceName: string;
+} | null {
+  const match = /^\S+\s+(Add|Rmv)\s+\d+\s+\d+\s+\S+\s+\S+\s+(.+)$/.exec(line.trim());
+  if (!match) return null;
+  const action = match[1] as 'Add' | 'Rmv';
+  const instanceName = match[2]!.trim();
+  if (!instanceName) return null;
+  return { action, instanceName };
+}
+
+/**
+ * Parse a macOS `dns-sd -L <instance> <type> local.` resolution line.
+ * Example: `... can be reached at Pixel-8.local.:37123 (interface 14)`
+ */
+export function parseDnsSdLookupLine(line: string): {
+  readonly hostname: string;
+  readonly port: number;
+} | null {
+  const match = /\bcan be reached at\s+([^\s:]+):(\d+)\b/i.exec(line);
+  if (!match) return null;
+  const hostname = match[1]!.replace(/\.$/, '');
+  const port = Number.parseInt(match[2]!, 10);
+  if (!hostname || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { hostname, port };
 }
 
 function parseAddress(raw: string): NormalizedHostPort | null {
@@ -193,6 +227,70 @@ export function normalizePairingCode(input: string): string {
   return compact;
 }
 
+/**
+ * Resolve a macOS Bonjour pairing service instance to an `IP:Port` address via `dns-sd -L`.
+ */
+async function resolveBonjourServiceDarwin(
+  instanceName: string,
+  serviceType: string,
+  timeoutMs = 3500,
+): Promise<NormalizedHostPort | null> {
+  const proc = Bun.spawn(['/usr/bin/dns-sd', '-L', instanceName, serviceType, 'local.'], {
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'ignore',
+  });
+
+  const killProc = (): void => {
+    try {
+      proc.kill();
+    } catch {
+      // Ignore if already exited
+    }
+  };
+
+  const timer = setTimeout(killProc, timeoutMs);
+  try {
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        const parsed = parseDnsSdLookupLine(line);
+        if (!parsed) continue;
+        killProc();
+        try {
+          const resolved = await dns.lookup(parsed.hostname, { family: 4 });
+          return {
+            host: resolved.address,
+            port: parsed.port,
+            address: `${resolved.address}:${parsed.port}`,
+          };
+        } catch {
+          return {
+            host: parsed.hostname,
+            port: parsed.port,
+            address: `${parsed.hostname}:${parsed.port}`,
+          };
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    killProc();
+  }
+}
+
 export interface QrPairingWatcherOptions {
   readonly client: AdbClient;
   readonly credentials: QrPairingCredentials;
@@ -202,8 +300,9 @@ export interface QrPairingWatcherOptions {
 }
 
 /**
- * Watches `adb mdns services` for an Android device scanning the active QR code,
- * automatically runs `adb pair` + `adb connect`, and strictly cleans up its timer on `stop()`.
+ * Watches `adb mdns services` (and macOS native Bonjour `dns-sd` as a parallel fallback)
+ * for an Android device scanning the active QR code, automatically runs `adb pair` + `adb connect`,
+ * and strictly cleans up its timers and child processes on `stop()`.
  */
 export class QrPairingWatcher {
   readonly #client: AdbClient;
@@ -213,6 +312,7 @@ export class QrPairingWatcher {
   readonly #onDiscoveredConnectServices?: (services: MdnsService[]) => void;
 
   #timer: ReturnType<typeof setInterval> | null = null;
+  #bonjourProc: ReturnType<typeof Bun.spawn> | null = null;
   #inFlight = false;
   #stopped = false;
   #completed = false;
@@ -235,6 +335,10 @@ export class QrPairingWatcher {
     this.#timer = setInterval(() => {
       void this.#poll();
     }, this.#intervalMs);
+
+    if (process.platform === 'darwin') {
+      this.#startDarwinBonjourWatcher();
+    }
   }
 
   stop(): void {
@@ -242,6 +346,65 @@ export class QrPairingWatcher {
     if (this.#timer !== null) {
       clearInterval(this.#timer);
       this.#timer = null;
+    }
+    if (this.#bonjourProc !== null) {
+      try {
+        this.#bonjourProc.kill();
+      } catch {
+        // Ignore if already exited
+      }
+      this.#bonjourProc = null;
+    }
+  }
+
+  #startDarwinBonjourWatcher(): void {
+    try {
+      const proc = Bun.spawn(
+        ['/usr/bin/dns-sd', '-B', '_adb-tls-pairing._tcp', 'local.'],
+        {
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'ignore',
+        },
+      );
+      this.#bonjourProc = proc;
+
+      void (async () => {
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          while (!this.#stopped && !this.#completed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              const entry = parseDnsSdBrowseLine(line);
+              if (
+                !entry ||
+                entry.action !== 'Add' ||
+                !entry.instanceName.startsWith(this.#credentials.serviceName)
+              ) {
+                continue;
+              }
+              const resolved = await resolveBonjourServiceDarwin(
+                entry.instanceName,
+                '_adb-tls-pairing._tcp',
+              );
+              if (resolved && !this.#stopped && !this.#completed) {
+                await this.#executePairAndConnect(resolved);
+              }
+            }
+          }
+        } catch {
+          // Ignore stream abort when stopped
+        }
+      })();
+    } catch {
+      // Non-fatal if dns-sd is unavailable
     }
   }
 
@@ -261,74 +424,83 @@ export class QrPairingWatcher {
       const pairingMatch = services.find(
         (s) =>
           s.serviceType.includes('_adb-tls-pairing._tcp') &&
-          s.instanceName === this.#credentials.serviceName,
+          s.instanceName.startsWith(this.#credentials.serviceName),
       );
 
       if (!pairingMatch) return;
-
-      this.#completed = true;
-      this.#onState({
-        stage: 'pairing',
-        message: `发现配对服务 ${pairingMatch.address}，正在自动执行 adb pair…`,
-        pairedAddress: pairingMatch.address,
+      await this.#executePairAndConnect({
+        host: pairingMatch.host,
+        port: pairingMatch.port,
+        address: pairingMatch.address,
       });
-
-      const pairRes = await this.#client.pair(
-        pairingMatch.address,
-        this.#credentials.password,
-      );
-      if (this.#stopped) return;
-
-      const pairOut = `${pairRes.stdout}\n${pairRes.stderr}`.trim();
-      if (pairRes.exitCode !== 0 || /failed/i.test(pairOut)) {
-        this.#onState({
-          stage: 'error',
-          message: `配对失败：${pairOut || `exit ${pairRes.exitCode}`}`,
-          pairedAddress: pairingMatch.address,
-        });
-        this.stop();
-        return;
-      }
-
-      // Attempt to locate & connect the newly paired device's `_adb-tls-connect._tcp` endpoint
-      this.#onState({
-        stage: 'connecting',
-        message: `配对成功（${pairingMatch.address}），正在查找并连接无线调试端口…`,
-        pairedAddress: pairingMatch.address,
-      });
-
-      let connectedAddress: string | undefined;
-      for (let attempt = 0; attempt < 3 && !this.#stopped; attempt++) {
-        const latest = await this.#client.mdnsServices();
-        const target = latest.find(
-          (s) =>
-            s.serviceType.includes('_adb-tls-connect._tcp') &&
-            s.host === pairingMatch.host,
-        );
-        if (target) {
-          const connRes = await this.#client.connect(target.address);
-          if (connRes.exitCode === 0) {
-            connectedAddress = target.address;
-          }
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 800));
-      }
-
-      if (this.#stopped) return;
-      this.#onState({
-        stage: 'paired',
-        message: connectedAddress
-          ? `配对并连接成功：${connectedAddress}`
-          : `配对成功（${pairingMatch.address}），设备将自动上线`,
-        pairedAddress: pairingMatch.address,
-        ...(connectedAddress ? { connectedAddress } : {}),
-      });
-      this.stop();
     } catch {
       // Transient mdns query errors are ignored while polling
     } finally {
       this.#inFlight = false;
     }
+  }
+
+  async #executePairAndConnect(pairingEndpoint: NormalizedHostPort): Promise<void> {
+    if (this.#stopped || this.#completed) return;
+    this.#completed = true;
+
+    this.#onState({
+      stage: 'pairing',
+      message: `发现配对服务 ${pairingEndpoint.address}，正在自动执行 adb pair…`,
+      pairedAddress: pairingEndpoint.address,
+    });
+
+    const pairRes = await this.#client.pair(
+      pairingEndpoint.address,
+      this.#credentials.password,
+    );
+    if (this.#stopped) return;
+
+    const pairOut = `${pairRes.stdout}\n${pairRes.stderr}`.trim();
+    if (pairRes.exitCode !== 0 || /failed/i.test(pairOut)) {
+      this.#onState({
+        stage: 'error',
+        message: `配对失败：${pairOut || `exit ${pairRes.exitCode}`}`,
+        pairedAddress: pairingEndpoint.address,
+      });
+      this.stop();
+      return;
+    }
+
+    // Attempt to locate & connect the newly paired device's `_adb-tls-connect._tcp` endpoint
+    this.#onState({
+      stage: 'connecting',
+      message: `配对成功（${pairingEndpoint.address}），正在查找并连接无线调试端口…`,
+      pairedAddress: pairingEndpoint.address,
+    });
+
+    let connectedAddress: string | undefined;
+    for (let attempt = 0; attempt < 8 && !this.#stopped; attempt++) {
+      const latest = await this.#client.mdnsServices();
+      const target = latest.find(
+        (s) =>
+          s.serviceType.includes('_adb-tls-connect._tcp') &&
+          s.host === pairingEndpoint.host,
+      );
+      if (target) {
+        const connRes = await this.#client.connect(target.address);
+        if (connRes.exitCode === 0) {
+          connectedAddress = target.address;
+        }
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+
+    if (this.#stopped) return;
+    this.#onState({
+      stage: 'paired',
+      message: connectedAddress
+        ? `配对并连接成功：${connectedAddress}`
+        : `配对成功（${pairingEndpoint.address}），设备将自动上线`,
+      pairedAddress: pairingEndpoint.address,
+      ...(connectedAddress ? { connectedAddress } : {}),
+    });
+    this.stop();
   }
 }

@@ -1,5 +1,5 @@
 id = "tadb"
 name = "tadb — Tern ADB Console"
-version = "0.2.0"
+version = "0.2.1"
 description = "Display online ADB devices in Tern's status bar and launch tadb in a split pane."
 window = "window.luau"
