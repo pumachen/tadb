@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { connect } from '@stencil-hq/tern';
+import { connect, PROGRAM_FEATURES } from '@stencil-hq/tern';
 import { getFallbackReason, passthroughAdb } from './env.ts';
 import { TadbApp } from './ui/app.tsx';
 
@@ -16,7 +16,10 @@ async function main(): Promise<void> {
     process.exit(passthroughAdb(args));
   }
 
-  const session = await connect({ app: 'tadb' });
+  const session = await connect({
+    app: 'tadb',
+    features: [...PROGRAM_FEATURES],
+  });
   if (!session) {
     process.exit(passthroughAdb(args));
   }

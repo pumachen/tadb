@@ -27,7 +27,7 @@ import type { AdbDevice, BatteryInfo } from '../adb/parsers.ts';
 import { openInteractiveShellPane } from '../adb/shell-launcher.ts';
 import { AdbDeviceTracker } from '../adb/tracker.ts';
 import { DevicesView } from './devices.tsx';
-import { applyEditEvent, type TextFieldState } from './input-utils.ts';
+import { applyEditEvent, applyKeyEvent, type TextFieldState } from './input-utils.ts';
 import { LogcatView } from './logcat.tsx';
 import { MonitorView } from './monitor.tsx';
 import { PairView, type PairMode } from './pair.tsx';
@@ -35,6 +35,15 @@ import { ScreenView } from './screen.tsx';
 import { ShellView, type ShellCommandRecord } from './shell.tsx';
 
 export type ActiveTab = 'devices' | 'pair' | 'screen' | 'logcat' | 'monitor' | 'shell';
+
+type FocusedInputKey =
+  | 'ip-connect-host'
+  | 'ip-connect-port'
+  | 'ip-pair-addr'
+  | 'ip-pair-code'
+  | 'logcat-pid-filter'
+  | 'logcat-keyword-filter'
+  | 'dock-shell-input';
 
 const TAB_ORDER: readonly ActiveTab[] = [
   'devices',
@@ -122,6 +131,7 @@ export class TadbApp {
   #shellRunning = false;
   #shellNextId = 1;
 
+  #focusedInputKey: FocusedInputKey | null = null;
   #banner: ToastBanner | null = null;
   #disposed = false;
   readonly #onSignal = (): void => {
@@ -155,11 +165,48 @@ export class TadbApp {
     this.start();
     try {
       for await (const input of this.#session) {
-        if (input.type !== 'key') continue;
+        if (input.type === 'event') {
+          if (input.event.ev === 'focus') {
+            this.#surface.focus(input.event.id);
+          }
+          continue;
+        }
         const { key } = input;
+        if (key.name === 'c' && key.ctrl) {
+          break;
+        }
+
+        if (this.#focusedInputKey !== null) {
+          if (key.name === 'escape') {
+            this.#blurInput();
+            continue;
+          }
+          if (key.name === 'enter') {
+            this.#submitFocusedInput();
+            continue;
+          }
+          if (key.name === 'tab') {
+            this.#blurInput();
+            const idx = TAB_ORDER.indexOf(this.#activeTab);
+            const nextIdx = key.shift
+              ? (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length
+              : (idx + 1) % TAB_ORDER.length;
+            this.#switchTab(TAB_ORDER[nextIdx]!);
+            continue;
+          }
+          const prev = this.#getFocusedFieldState();
+          if (prev) {
+            const next = applyKeyEvent(prev, key);
+            if (next !== null) {
+              this.#setFocusedFieldState(next);
+              this.render();
+            }
+          }
+          continue;
+        }
+
         if (
           key.name === 'escape' ||
-          (key.name === 'c' && key.ctrl) ||
           (key.name === 'q' && !key.ctrl && !key.alt && !key.meta)
         ) {
           break;
@@ -183,6 +230,88 @@ export class TadbApp {
       }
     } finally {
       await this.dispose();
+    }
+  }
+
+  #focusInput(nodeId: string, key: FocusedInputKey): void {
+    this.#focusedInputKey = key;
+    this.#surface.focus(nodeId);
+  }
+
+  #blurInput(): void {
+    if (this.#focusedInputKey === null) return;
+    this.#focusedInputKey = null;
+    this.#surface.focus(null);
+  }
+
+  #getFocusedFieldState(): TextFieldState | null {
+    switch (this.#focusedInputKey) {
+      case 'ip-connect-host':
+        return this.#connectIpInput;
+      case 'ip-connect-port':
+        return this.#connectPortInput;
+      case 'ip-pair-addr':
+        return this.#pairAddrInput;
+      case 'ip-pair-code':
+        return this.#pairCodeInput;
+      case 'logcat-pid-filter':
+        return this.#logPidOrPkg;
+      case 'logcat-keyword-filter':
+        return this.#logKeyword;
+      case 'dock-shell-input':
+        return this.#shellInput;
+      default:
+        return null;
+    }
+  }
+
+  #setFocusedFieldState(state: TextFieldState): void {
+    switch (this.#focusedInputKey) {
+      case 'ip-connect-host':
+        this.#connectIpInput = state;
+        break;
+      case 'ip-connect-port':
+        this.#connectPortInput = state;
+        break;
+      case 'ip-pair-addr':
+        this.#pairAddrInput = state;
+        break;
+      case 'ip-pair-code':
+        this.#pairCodeInput = state;
+        break;
+      case 'logcat-pid-filter': {
+        this.#logPidOrPkg = state;
+        const q = state.text.trim();
+        if (!q || /^\d+$/.test(q)) {
+          this.#logResolvedPids = new Set();
+        }
+        break;
+      }
+      case 'logcat-keyword-filter':
+        this.#logKeyword = state;
+        break;
+      case 'dock-shell-input':
+        this.#shellInput = state;
+        break;
+    }
+  }
+
+  #submitFocusedInput(): void {
+    switch (this.#focusedInputKey) {
+      case 'ip-connect-host':
+      case 'ip-connect-port':
+        void this.#submitIpConnect();
+        break;
+      case 'ip-pair-addr':
+      case 'ip-pair-code':
+        void this.#submitIpPair();
+        break;
+      case 'logcat-pid-filter':
+        void this.#resolvePackagePids(this.#logPidOrPkg.text.trim());
+        break;
+      case 'dock-shell-input':
+        void this.#runShellCommand();
+        break;
     }
   }
 
@@ -316,6 +445,9 @@ export class TadbApp {
 
   #switchTab(tab: ActiveTab): void {
     if (this.#activeTab === tab) return;
+    if (this.#focusedInputKey && this.#focusedInputKey !== 'dock-shell-input') {
+      this.#blurInput();
+    }
     const prev = this.#activeTab;
     this.#activeTab = tab;
 
@@ -1186,6 +1318,7 @@ export class TadbApp {
                 this.#pairAddrInput = applyEditEvent(this.#pairAddrInput, ev);
                 this.render();
               }}
+              onFocusPairAddr={(id) => this.#focusInput(id, 'ip-pair-addr')}
               onClearPairAddr={() => {
                 this.#pairAddrInput = { text: '', cursor: 0 };
                 this.render();
@@ -1194,6 +1327,7 @@ export class TadbApp {
                 this.#pairCodeInput = applyEditEvent(this.#pairCodeInput, ev);
                 this.render();
               }}
+              onFocusPairCode={(id) => this.#focusInput(id, 'ip-pair-code')}
               onClearPairCode={() => {
                 this.#pairCodeInput = { text: '', cursor: 0 };
                 this.render();
@@ -1203,6 +1337,7 @@ export class TadbApp {
                 this.#connectIpInput = applyEditEvent(this.#connectIpInput, ev);
                 this.render();
               }}
+              onFocusConnectIp={(id) => this.#focusInput(id, 'ip-connect-host')}
               onClearConnectIp={() => {
                 this.#connectIpInput = { text: '', cursor: 0 };
                 this.render();
@@ -1211,6 +1346,7 @@ export class TadbApp {
                 this.#connectPortInput = applyEditEvent(this.#connectPortInput, ev);
                 this.render();
               }}
+              onFocusConnectPort={(id) => this.#focusInput(id, 'ip-connect-port')}
               onClearConnectPort={() => {
                 this.#connectPortInput = { text: '', cursor: 0 };
                 this.render();
@@ -1264,6 +1400,7 @@ export class TadbApp {
                 }
                 this.render();
               }}
+              onFocusPidOrPkg={(id) => this.#focusInput(id, 'logcat-pid-filter')}
               onClearPidOrPkg={() => {
                 this.#logPidOrPkg = { text: '', cursor: 0 };
                 this.#logResolvedPids = new Set();
@@ -1278,6 +1415,7 @@ export class TadbApp {
                 this.#logKeyword = applyEditEvent(this.#logKeyword, ev);
                 this.render();
               }}
+              onFocusKeyword={(id) => this.#focusInput(id, 'logcat-keyword-filter')}
               onClearKeyword={() => {
                 this.#logKeyword = { text: '', cursor: 0 };
                 this.render();
@@ -1368,6 +1506,7 @@ export class TadbApp {
                   disabled: !active || active.state !== 'device',
                 },
               ]}
+              onFocus={(ev) => this.#focusInput(ev.id, 'dock-shell-input')}
               onEdit={(ev: EditEvent) => {
                 this.#shellInput = applyEditEvent(this.#shellInput, ev);
                 this.render();

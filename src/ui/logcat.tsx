@@ -16,9 +16,11 @@ export interface LogcatViewProps {
   readonly streamError: string | null;
   readonly onChangeLevel: (level: LogLevel) => void;
   readonly onEditPidOrPkg: (ev: EditEvent) => void;
+  readonly onFocusPidOrPkg: (nodeId: string) => void;
   readonly onClearPidOrPkg: () => void;
   readonly onSubmitPidOrPkg: (text: string) => void;
   readonly onEditKeyword: (ev: EditEvent) => void;
+  readonly onFocusKeyword: (nodeId: string) => void;
   readonly onClearKeyword: () => void;
   readonly onTogglePause: () => void;
   readonly onClearLogs: () => void;
@@ -114,6 +116,7 @@ export function LogcatView(props: LogcatViewProps): JSX.Element {
           text={pidOrPkg.text}
           cursor={pidOrPkg.cursor}
           min={{ w: '24ch' }}
+          onFocus={(ev) => props.onFocusPidOrPkg(ev.id)}
           onEdit={props.onEditPidOrPkg}
           onSend={(ev) => props.onSubmitPidOrPkg(ev.text)}
           onAction={{ clear: props.onClearPidOrPkg }}
@@ -128,6 +131,7 @@ export function LogcatView(props: LogcatViewProps): JSX.Element {
           cursor={keyword.cursor}
           grow={1}
           min={{ w: '24ch' }}
+          onFocus={(ev) => props.onFocusKeyword(ev.id)}
           onEdit={props.onEditKeyword}
           onAction={{ clear: props.onClearKeyword }}
         />

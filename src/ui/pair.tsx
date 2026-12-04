@@ -26,13 +26,17 @@ export interface PairViewProps {
   readonly onChangeMode: (mode: PairMode) => void;
   readonly onRegenerateQr: () => void;
   readonly onEditPairAddr: (ev: EditEvent) => void;
+  readonly onFocusPairAddr: (nodeId: string) => void;
   readonly onClearPairAddr: () => void;
   readonly onEditPairCode: (ev: EditEvent) => void;
+  readonly onFocusPairCode: (nodeId: string) => void;
   readonly onClearPairCode: () => void;
   readonly onSubmitIpPair: () => void;
   readonly onEditConnectIp: (ev: EditEvent) => void;
+  readonly onFocusConnectIp: (nodeId: string) => void;
   readonly onClearConnectIp: () => void;
   readonly onEditConnectPort: (ev: EditEvent) => void;
+  readonly onFocusConnectPort: (nodeId: string) => void;
   readonly onClearConnectPort: () => void;
   readonly onSubmitConnect: (addrOverride?: string) => void;
   readonly onSubmitDisconnect: (addrOverride?: string) => void;
@@ -134,6 +138,7 @@ export function PairView(props: PairViewProps): JSX.Element {
                     placeholder="192.168.1.42"
                     text={connectIpInput.text}
                     cursor={connectIpInput.cursor}
+                    onFocus={(ev) => props.onFocusConnectIp(ev.id)}
                     onEdit={props.onEditConnectIp}
                     onSend={() => props.onSubmitConnect()}
                     onAction={{ clear: props.onClearConnectIp }}
@@ -156,6 +161,7 @@ export function PairView(props: PairViewProps): JSX.Element {
                     placeholder="5555"
                     text={connectPortInput.text}
                     cursor={connectPortInput.cursor}
+                    onFocus={(ev) => props.onFocusConnectPort(ev.id)}
                     onEdit={props.onEditConnectPort}
                     onSend={() => props.onSubmitConnect()}
                     onAction={{ clear: props.onClearConnectPort }}
@@ -307,6 +313,7 @@ export function PairView(props: PairViewProps): JSX.Element {
                 placeholder="192.168.1.42:37123"
                 text={pairAddrInput.text}
                 cursor={pairAddrInput.cursor}
+                onFocus={(ev) => props.onFocusPairAddr(ev.id)}
                 onEdit={props.onEditPairAddr}
                 onAction={{ clear: props.onClearPairAddr }}
               />
@@ -324,6 +331,7 @@ export function PairView(props: PairViewProps): JSX.Element {
                 placeholder="123456"
                 text={pairCodeInput.text}
                 cursor={pairCodeInput.cursor}
+                onFocus={(ev) => props.onFocusPairCode(ev.id)}
                 onEdit={props.onEditPairCode}
                 onSend={() => props.onSubmitIpPair()}
                 onAction={{ clear: props.onClearPairCode }}
