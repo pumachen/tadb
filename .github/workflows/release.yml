@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Verify before release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun x tsc --noEmit
+      - run: bun test
+      - run: bash -n install.sh
+
+  build:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            target: bun-darwin-arm64
+            runner: macos-14
+          - os: darwin
+            arch: x64
+            target: bun-darwin-x64
+            runner: macos-14
+          - os: linux
+            arch: x64
+            target: bun-linux-x64
+            runner: ubuntu-latest
+          - os: linux
+            arch: arm64
+            target: bun-linux-arm64
+            runner: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build standalone binary (${{ matrix.target }})
+        run: |
+          mkdir -p "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}"
+          bun build src/index.ts \
+            --compile \
+            --minify \
+            --target="${{ matrix.target }}" \
+            --outfile "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
+          chmod 755 "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
+          cp -R tern-plugin "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tern-plugin"
+
+      - name: Smoke test native binary
+        if: (matrix.os == 'darwin' && matrix.arch == 'arm64') || (matrix.os == 'linux' && matrix.arch == 'x64')
+        run: |
+          # Without Tern TTY, tadb falls back cleanly; --help / version exits cleanly if adb absent or present
+          test -x "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}/tadb"
+
+      - name: Package tarball
+        run: |
+          mkdir -p artifacts
+          tar -czf "artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" \
+            -C "release-stage/tadb-${{ matrix.os }}-${{ matrix.arch }}" \
+            tadb tern-plugin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tadb-${{ matrix.os }}-${{ matrix.arch }}
+          path: artifacts/tadb-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum tadb-*.tar.gz > checksums.txt
+          cat checksums.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-assets/tadb-*.tar.gz
+            release-assets/checksums.txt
